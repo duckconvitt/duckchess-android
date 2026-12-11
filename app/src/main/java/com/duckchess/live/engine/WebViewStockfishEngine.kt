@@ -1,0 +1,205 @@
+package com.duckchess.live.engine
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+
+/**
+ * Headless WebView Stockfish (WASM with automatic ASM.js fallback).
+ * Lazily initialized ONLY when native ARM libstockfish.so cannot run (e.g. x86_64 PC emulators like BlueStacks).
+ */
+class WebViewStockfishEngine(private val context: Context) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val lineQueue = LinkedBlockingQueue<String>()
+
+    @Volatile
+    private var webView: WebView? = null
+
+    @Volatile
+    private var started = false
+
+    @Volatile
+    private var permanentlyFailed = false
+
+    fun ensureStarted(): Boolean {
+        if (started && webView != null) return true
+        if (permanentlyFailed) return false
+
+        val mainLooper = Looper.getMainLooper() ?: run {
+            permanentlyFailed = true
+            return false
+        }
+        if (Thread.currentThread() == mainLooper.thread) {
+            return false
+        }
+
+        lineQueue.clear()
+        val initLatch = CountDownLatch(1)
+        var createErr: Throwable? = null
+
+        mainHandler.post {
+            try {
+                createWebViewInternal()
+            } catch (t: Throwable) {
+                createErr = t
+            } finally {
+                initLatch.countDown()
+            }
+        }
+
+        if (!initLatch.await(5, TimeUnit.SECONDS) || createErr != null || webView == null) {
+            permanentlyFailed = true
+            destroy()
+            return false
+        }
+
+        // Wait for __booted__ from engine-worker.html
+        val deadline = System.currentTimeMillis() + 7000L
+        var booted = false
+        while (System.currentTimeMillis() < deadline) {
+            val line = pollLine(300L) ?: continue
+            if (line == "__booted__") {
+                booted = true
+                break
+            }
+        }
+        if (!booted) {
+            permanentlyFailed = true
+            destroy()
+            return false
+        }
+
+        sendCommand("uci")
+        var gotUciOk = false
+        while (System.currentTimeMillis() < deadline) {
+            val line = pollLine(400L) ?: continue
+            if (line.trim() == "uciok") {
+                gotUciOk = true
+                break
+            }
+        }
+        if (!gotUciOk) {
+            permanentlyFailed = true
+            destroy()
+            return false
+        }
+
+        sendCommand("setoption name Hash value 16")
+        sendCommand("isready")
+        while (System.currentTimeMillis() < deadline) {
+            val line = pollLine(400L) ?: continue
+            if (line.trim() == "readyok") break
+        }
+        started = true
+        return true
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWebViewInternal() {
+        val wv = WebView(context.applicationContext)
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = false
+            cacheMode = WebSettings.LOAD_NO_CACHE
+            allowFileAccess = false
+            allowContentAccess = false
+        }
+        wv.addJavascriptInterface(object {
+            @JavascriptInterface
+            fun onUciLine(line: String?) {
+                if (line != null) {
+                    lineQueue.offer(line)
+                }
+            }
+
+            @JavascriptInterface
+            fun onEngineError(msg: String?) {
+                if (msg != null) {
+                    lineQueue.offer("__error__:$msg")
+                }
+            }
+        }, "DuckEngineBridge")
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val url = request?.url ?: return null
+                if (url.host != "duckchess.local") return null
+                val name = url.lastPathSegment ?: "engine-worker.html"
+                val allowed = setOf("engine-worker.html", "stockfish.wasm.js", "stockfish.wasm", "stockfish.js")
+                if (name !in allowed) return null
+
+                return try {
+                    val stream = context.assets.open("engine/$name")
+                    val mime = when {
+                        name.endsWith(".html") -> "text/html"
+                        name.endsWith(".wasm") -> "application/wasm"
+                        else -> "application/javascript"
+                    }
+                    val encoding = if (name.endsWith(".wasm")) null else "UTF-8"
+                    WebResourceResponse(
+                        mime,
+                        encoding,
+                        200,
+                        "OK",
+                        mapOf("Access-Control-Allow-Origin" to "*"),
+                        stream
+                    )
+                } catch (_: IOException) {
+                    null
+                }
+            }
+        }
+        wv.loadUrl("https://duckchess.local/engine-worker.html")
+        webView = wv
+    }
+
+    fun clearPendingLines() {
+        lineQueue.clear()
+    }
+
+    fun sendCommand(cmd: String) {
+        val quoted = JSONObject.quote(cmd)
+        mainHandler.post {
+            try {
+                webView?.evaluateJavascript("window.sendUci && window.sendUci($quoted);", null)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun pollLine(timeoutMs: Long): String? {
+        return try {
+            lineQueue.poll(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            null
+        }
+    }
+
+    fun destroy() {
+        started = false
+        val old = webView
+        webView = null
+        lineQueue.clear()
+        if (old != null) {
+            mainHandler.post {
+                try {
+                    old.loadUrl("about:blank")
+                    old.destroy()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+}

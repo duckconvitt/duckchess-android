@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>duckchess-wasm-engine</title>
+</head>
+<body>
+<script>
+(function() {
+  var worker = null;
+  var usingJsFallback = false;
+  var gotAnyUci = false;
+  var pendingCmds = [];
+
+  function emitLine(line) {
+    try {
+      if (window.DuckEngineBridge && window.DuckEngineBridge.onUciLine) {
+        window.DuckEngineBridge.onUciLine(String(line));
+      }
+    } catch (e) {}
+  }
+
+  function emitError(msg) {
+    try {
+      if (window.DuckEngineBridge && window.DuckEngineBridge.onEngineError) {
+        window.DuckEngineBridge.onEngineError(String(msg));
+      }
+    } catch (e) {}
+  }
+
+  function spawnWorker(scriptUrl) {
+    try {
+      var w = new Worker(scriptUrl);
+      w.onmessage = function(ev) {
+        var line = typeof ev.data === "string" ? ev.data : String(ev.data || "");
+        gotAnyUci = true;
+        emitLine(line);
+      };
+      w.onerror = function(err) {
+        if (!usingJsFallback && !gotAnyUci) {
+          usingJsFallback = true;
+          try { w.terminate(); } catch (e) {}
+          worker = spawnWorker("https://duckchess.local/stockfish.js");
+          if (worker) {
+            for (var i = 0; i < pendingCmds.length; i++) {
+              worker.postMessage(pendingCmds[i]);
+            }
+          }
+          return;
+        }
+        emitError(err && err.message ? err.message : "worker error");
+      };
+      return w;
+    } catch (e) {
+      if (!usingJsFallback) {
+        usingJsFallback = true;
+        return spawnWorker("https://duckchess.local/stockfish.js");
+      }
+      emitError(e);
+      return null;
+    }
+  }
+
+  var hasWasm = typeof WebAssembly === "object" && typeof WebAssembly.instantiate === "function";
+  worker = spawnWorker(hasWasm ? "https://duckchess.local/stockfish.wasm.js" : "https://duckchess.local/stockfish.js");
+  if (!hasWasm) usingJsFallback = true;
+
+  window.sendUci = function(cmd) {
+    if (!gotAnyUci && pendingCmds.length < 16) {
+      pendingCmds.push(cmd);
+    }
+    if (worker) {
+      worker.postMessage(cmd);
+    }
+  };
+
+  emitLine("__booted__");
+})();
+</script>
+</body>
+</html>
