@@ -4,13 +4,17 @@ import com.duckchess.live.chess.ChessPosition
 import com.duckchess.live.chess.GameStateTracker
 import com.duckchess.live.chess.OpeningBook
 import com.duckchess.live.engine.FallbackTacticalEngine
+import com.duckchess.live.model.LiveSettings
+import com.duckchess.live.model.LiveStatusSnapshot
 import com.duckchess.live.model.MoveCategory
 import com.duckchess.live.model.MoveSuggestion
 import com.duckchess.live.vision.BoardDetector
 import com.duckchess.live.vision.DuckVisionEngine
 import com.duckchess.live.vision.GeometricArrowMask
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedInputStream
@@ -763,5 +767,47 @@ class VisionPipelineTest {
             assertEquals("g5f7", forcedSac[0].move)
             assertEquals(MoveCategory.BRILLIANT, forcedSac[0].category)
         }
+    }
+
+    @Test
+    fun testFlagSecureBlackFrameRejectsFalseBoardAndV22ContractsDefaultCleanly() {
+        val w = 540
+        val h = 1200
+        val blackFrame = IntArray(w * h) { 0xFF000000.toInt() }
+        // Simulate floating HUD pill visible over a FLAG_SECURE blacked-out Chess.com window
+        for (y in 70 until 135) {
+            for (x in 16 until 260) {
+                blackFrame[y * w + x] = if ((x + y) % 7 == 0) 0xFFD9FF61.toInt() else 0xFF141812.toInt()
+            }
+        }
+        assertNull("FLAG_SECURE black frame must never hallucinate a chessboard", BoardDetector.locateBoard(blackFrame, w, h))
+
+        val defaultSettings = LiveSettings()
+        assertEquals("https://www.chess.com/play/online", defaultSettings.inAppChessUrl)
+        val defaultStatus = LiveStatusSnapshot()
+        assertFalse(defaultStatus.isProtectedBlackFrame)
+        assertFalse(defaultStatus.inAppModeActive)
+    }
+
+    @Test
+    fun testInAppWebScrolledViewportRelocatesBoardWithoutLosingPosition() {
+        val pos = ChessPosition.start().applyUci("e2e4")!!.applyUci("c7c6")!!
+        val initialFrame = renderPhoneScreenshot(pos, orientation = "white", boardTop = 320)
+        val scrolledFrame = renderPhoneScreenshot(pos, orientation = "white", boardTop = 196)
+
+        val det1 = BoardDetector.locateBoard(initialFrame, 540, 1200)
+        assertNotNull(det1)
+        assertTrue(abs(det1!!.top - 320) <= 6)
+
+        val det2 = BoardDetector.locateBoard(scrolledFrame, 540, 1200)
+        assertNotNull(det2)
+        assertTrue("Scrolled In-App WebView board must re-lock accurately", abs(det2!!.top - 196) <= 6)
+
+        val engine = DuckVisionEngine(null)
+        val canonical2 = engine.cropAndCanonicalize(scrolledFrame, 540, 1200, det2.left, det2.top, det2.size)
+        val opening2 = engine.inferOpeningPosition(canonical2, maxPlies = 4, arrowMask = null)
+        assertNotNull(opening2)
+        assertEquals(pos.boardFen(), opening2!!.boardFen)
+        assertEquals("white", opening2.orientation)
     }
 }

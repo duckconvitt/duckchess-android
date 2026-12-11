@@ -89,12 +89,15 @@ data class LiveSettings(
     val blackOpeningKey: String = "",
     val arrowOpacityPercent: Int = 88,
     val showOverlayArrows: Boolean = true,
-    val showOverlayEvalBar: Boolean = true
+    val showOverlayEvalBar: Boolean = true,
+    val inAppChessUrl: String = "https://www.chess.com/play/online"
 )
 
 data class LiveStatusSnapshot(
     val serviceRunning: Boolean = false,
     val hasProjection: Boolean = false,
+    val inAppModeActive: Boolean = false,
+    val isProtectedBlackFrame: Boolean = false,
     val fen: String = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
     val boardFen: String = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
     val orientation: String = "white",
@@ -102,7 +105,7 @@ data class LiveStatusSnapshot(
     val fullmoveNumber: Int = 1,
     val lastMoveUci: String? = null,
     val checkSquare: String? = null,
-    val statusMessage: String = "Bấm Bật theo dõi để nhận diện bàn cờ trực tiếp",
+    val statusMessage: String = "Mở Web Cờ trong app hoặc bật Khung nổi để phân tích trực tiếp",
     val analysis: AnalysisSnapshot? = null,
     val learnedThemeCount: Int = 0,
     val boardNormRect: NormalizedRect? = null

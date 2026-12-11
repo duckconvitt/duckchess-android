@@ -92,10 +92,15 @@ class StockfishUciEngine(private val context: Context) {
             nativeFailed = true
         }
 
+        val wasReady = wasmEngine.isReady
         if (wasmEngine.ensureStarted()) {
+            if (!wasReady) {
+                configuredWasmElo = Int.MIN_VALUE
+            }
             try {
                 return runWasmUciSearch(pos, movetimeMs, multipv, elo, reqGen)
             } catch (_: Exception) {
+                configuredWasmElo = Int.MIN_VALUE
                 wasmEngine.destroy()
             }
         }

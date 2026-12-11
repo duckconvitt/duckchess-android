@@ -65,6 +65,7 @@ class BoardOverlayView(context: Context) : View(context) {
     private var realScreenW: Int = 1080
     private var realScreenH: Int = 2400
     private val locOnScreen = IntArray(2)
+    var useLocalContainerBounds: Boolean = false
     var onViewportChanged: ((Int, Int) -> Unit)? = null
 
     fun setScreenMetrics(w: Int, h: Int) {
@@ -126,12 +127,24 @@ class BoardOverlayView(context: Context) : View(context) {
         canvas.drawPoint(0f, 0f, nudgePaint)
 
         val norm = boardNormRect ?: return
-        getLocationOnScreen(locOnScreen)
-
-        val left = norm.left * realScreenW - locOnScreen[0]
-        val top = norm.top * realScreenH - locOnScreen[1]
-        val bw = norm.width() * realScreenW
-        val bh = norm.height() * realScreenH
+        val left: Float
+        val top: Float
+        val bw: Float
+        val bh: Float
+        if (useLocalContainerBounds) {
+            val vw = max(1, width).toFloat()
+            val vh = max(1, height).toFloat()
+            left = norm.left * vw
+            top = norm.top * vh
+            bw = norm.width() * vw
+            bh = norm.height() * vh
+        } else {
+            getLocationOnScreen(locOnScreen)
+            left = norm.left * realScreenW - locOnScreen[0]
+            top = norm.top * realScreenH - locOnScreen[1]
+            bw = norm.width() * realScreenW
+            bh = norm.height() * realScreenH
+        }
         if (bw < 40f || bh < 40f) return
 
         // Adaptive Eval Bar (drawn outside the 8x8 board area)

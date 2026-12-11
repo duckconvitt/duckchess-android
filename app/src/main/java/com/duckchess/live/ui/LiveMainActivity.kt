@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -130,7 +131,7 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             setTypeface(null, Typeface.BOLD)
         })
         titleCol.addView(TextView(this).apply {
-            text = "ANDROID LIVE ANALYZER · v2.1 (AUTO)"
+            text = "ANDROID LIVE ANALYZER · v2.2 (AUTO)"
             setTextColor(Color.parseColor("#8FA17D"))
             textSize = 10.5f
             letterSpacing = 0.08f
@@ -149,12 +150,36 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
 
         // Action & Status Card
         val actionCard = makeCard()
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        toggleBtn = Button(this).apply {
-            text = "▶ Bật Theo Dõi Trực Tiếp"
+
+        val inAppWebBtn = Button(this).apply {
+            text = "🌐 Chơi Ngay Trong App (Chess.com / Lichess)"
             setTextColor(Color.parseColor("#0F120D"))
+            textSize = 13.5f
             setTypeface(null, Typeface.BOLD)
             background = solidBg("#D9FF61", 10)
+            setOnClickListener {
+                InAppChessActivity.launch(this@LiveMainActivity)
+            }
+        }
+        actionCard.addView(
+            inAppWebBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)).apply {
+                bottomMargin = dp(4)
+            }
+        )
+        actionCard.addView(TextView(this).apply {
+            text = "Khuyên dùng: Không cần cấp quyền quay màn hình · Không lo màn hình đen trên app Chess.com"
+            setTextColor(Color.parseColor("#9AB37E"))
+            textSize = 11f
+            setPadding(dp(2), 0, dp(2), dp(10))
+        })
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        toggleBtn = Button(this).apply {
+            text = "▶ Bật Khung Nổi Ngoài App"
+            setTextColor(Color.parseColor("#E8EBE2"))
+            setTypeface(null, Typeface.BOLD)
+            background = cardBg("#222B1B", "#5E7429", 10)
             setOnClickListener { onPrimaryActionClicked() }
         }
         syncBtn = Button(this).apply {
@@ -167,12 +192,12 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
                 })
             }
         }
-        btnRow.addView(toggleBtn, LinearLayout.LayoutParams(0, dp(44), 1.7f).apply { marginEnd = dp(8) })
-        btnRow.addView(syncBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
+        btnRow.addView(toggleBtn, LinearLayout.LayoutParams(0, dp(42), 1.7f).apply { marginEnd = dp(8) })
+        btnRow.addView(syncBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
         actionCard.addView(btnRow)
 
         statusLabel = TextView(this).apply {
-            text = "Bấm Bật theo dõi để nhận diện bàn cờ trực tiếp"
+            text = "Mở Web Cờ trong app hoặc bật Khung nổi để phân tích trực tiếp"
             setTextColor(Color.parseColor("#A5B09B"))
             textSize = 12f
             setPadding(0, dp(8), 0, 0)
@@ -305,8 +330,13 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             return
         }
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mgr.createScreenCaptureIntent()
+        }
         @Suppress("DEPRECATION")
-        startActivityForResult(mgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        startActivityForResult(captureIntent, REQ_MEDIA_PROJECTION)
     }
 
     @Deprecated("Deprecated in Java")
@@ -408,16 +438,19 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
         runOnUiThread {
             val hasOverlay = Settings.canDrawOverlays(this)
             if (!hasOverlay) {
-                toggleBtn.text = "🔓 Cấp quyền Hiển thị nổi"
+                toggleBtn.text = "🔓 Cấp quyền Khung nổi"
+                toggleBtn.setTextColor(Color.parseColor("#0F120D"))
                 toggleBtn.background = solidBg("#FFB74D", 10)
                 syncBtn.isEnabled = false
             } else if (snapshot.serviceRunning) {
-                toggleBtn.text = "⏹ Dừng Theo Dõi"
+                toggleBtn.text = "⏹ Dừng Khung Nổi"
+                toggleBtn.setTextColor(Color.parseColor("#0F120D"))
                 toggleBtn.background = solidBg("#FF6B6B", 10)
                 syncBtn.isEnabled = true
             } else {
-                toggleBtn.text = "▶ Bật Theo Dõi Trực Tiếp"
-                toggleBtn.background = solidBg("#D9FF61", 10)
+                toggleBtn.text = "▶ Bật Khung Nổi Ngoài App"
+                toggleBtn.setTextColor(Color.parseColor("#E8EBE2"))
+                toggleBtn.background = cardBg("#222B1B", "#5E7429", 10)
                 syncBtn.isEnabled = false
             }
 

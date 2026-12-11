@@ -2,9 +2,11 @@ package com.duckchess.live.engine
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -33,6 +35,12 @@ class WebViewStockfishEngine(private val context: Context) {
     @Volatile
     private var permanentlyFailed = false
 
+    @Volatile
+    private var bootFailures = 0
+
+    val isReady: Boolean
+        get() = started && webView != null
+
     fun ensureStarted(): Boolean {
         if (started && webView != null) return true
         if (permanentlyFailed) return false
@@ -60,7 +68,8 @@ class WebViewStockfishEngine(private val context: Context) {
         }
 
         if (!initLatch.await(5, TimeUnit.SECONDS) || createErr != null || webView == null) {
-            permanentlyFailed = true
+            bootFailures++
+            if (bootFailures >= 3) permanentlyFailed = true
             destroy()
             return false
         }
@@ -76,7 +85,8 @@ class WebViewStockfishEngine(private val context: Context) {
             }
         }
         if (!booted) {
-            permanentlyFailed = true
+            bootFailures++
+            if (bootFailures >= 3) permanentlyFailed = true
             destroy()
             return false
         }
@@ -91,7 +101,8 @@ class WebViewStockfishEngine(private val context: Context) {
             }
         }
         if (!gotUciOk) {
-            permanentlyFailed = true
+            bootFailures++
+            if (bootFailures >= 3) permanentlyFailed = true
             destroy()
             return false
         }
@@ -102,6 +113,7 @@ class WebViewStockfishEngine(private val context: Context) {
             val line = pollLine(400L) ?: continue
             if (line.trim() == "readyok") break
         }
+        bootFailures = 0
         started = true
         return true
     }
@@ -159,6 +171,20 @@ class WebViewStockfishEngine(private val context: Context) {
                 } catch (_: IOException) {
                     null
                 }
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    started = false
+                    webView = null
+                    lineQueue.offer("__error__:renderer_gone")
+                    try {
+                        view?.destroy()
+                    } catch (_: Throwable) {
+                    }
+                    return true
+                }
+                return super.onRenderProcessGone(view, detail)
             }
         }
         wv.loadUrl("https://duckchess.local/engine-worker.html")

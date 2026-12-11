@@ -24,14 +24,16 @@ import com.duckchess.live.model.NormalizedRect
 import kotlin.math.abs
 
 /**
- * Minimalist, 100% auto-detecting draggable floating HUD over any chess app:
+ * Minimalist, 100% auto-detecting draggable floating HUD (supports BOTH system WindowManager overlay
+ * over external apps AND in-process FrameLayout container inside InAppChessActivity):
  * - Expanded Pill: 🦆 + Eval & Best Move | ↻ Sync | ⚙ Quick Settings | − Bubble | ✕ Stop
- * - Collapsed Bubble: 42dp Duck icon, tap to expand
+ * - Optional FLAG_SECURE rescue banner when external chess app blocks MediaProjection
+ * - Collapsed Bubble: 48dp DuckChess badge logo, tap to expand
  */
 class FloatingHudView(
     context: Context,
-    private val windowManager: WindowManager,
-    private val layoutParams: WindowManager.LayoutParams,
+    private val windowManager: WindowManager?,
+    private val windowLayoutParams: WindowManager.LayoutParams?,
     private val settingsStore: SettingsStore,
     private val callbacks: Callbacks
 ) : LinearLayout(context) {
@@ -39,9 +41,11 @@ class FloatingHudView(
     interface Callbacks {
         fun onSyncClicked()
         fun onStopClicked()
+        fun onOpenInAppWebClicked() {}
     }
 
     private val pillRoot: LinearLayout
+    private val blackScreenBanner: TextView
     private val bubbleRoot: LinearLayout
     private lateinit var quickPanel: LinearLayout
     private val summaryText: TextView
@@ -121,6 +125,28 @@ class FloatingHudView(
         pillRoot.addView(minBtn)
         pillRoot.addView(closeBtn)
         addView(pillRoot)
+
+        // 1b. Rescue banner when external chess app blocks screen capture via FLAG_SECURE
+        blackScreenBanner = TextView(context).apply {
+            text = "⚠ App cờ chặn quay màn hình · Bấm 🌐 Mở Web Cờ"
+            setTextColor(Color.parseColor("#FFE082"))
+            textSize = 10.5f
+            paint.isFakeBoldText = true
+            visibility = View.GONE
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2B1D12"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.parseColor("#FFB74D"))
+            }
+            setOnClickListener { callbacks.onOpenInAppWebClicked() }
+        }
+        addView(
+            blackScreenBanner,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(5)
+            }
+        )
 
         // 2. Quick Settings Popover (Elo + Toggles — 100% auto orientation & board region)
         quickPanel = LinearLayout(context).apply {
@@ -224,6 +250,27 @@ class FloatingHudView(
         )
         refreshOpeningSelectorLabels()
 
+        if (windowManager != null) {
+            val openInAppBtn = TextView(context).apply {
+                text = "🌐 Mở Chess.com / Lichess trong duckchess"
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#D9FF61"))
+                textSize = 10.8f
+                paint.isFakeBoldText = true
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#1D2615"))
+                    cornerRadius = dp(7).toFloat()
+                    setStroke(dp(1), Color.parseColor("#637A2B"))
+                }
+                setOnClickListener { callbacks.onOpenInAppWebClicked() }
+            }
+            quickPanel.addView(
+                openInAppBtn,
+                LayoutParams(dp(232), LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
+            )
+        }
+
         addView(quickPanel)
 
         // 3. Collapsed Bubble -> Pure DuckChess Golden-Bordered Badge Logo (48dp)
@@ -245,8 +292,19 @@ class FloatingHudView(
     fun render(snapshot: LiveStatusSnapshot) {
         val evalTxt = snapshot.analysis?.evaluation?.formatText() ?: "0.0"
         val bestTxt = snapshot.analysis?.bestSan ?: snapshot.analysis?.bestMove ?: "-"
-        summaryText.text = "$evalTxt · $bestTxt"
+        summaryText.text = if (snapshot.isProtectedBlackFrame && windowManager != null) {
+            "⚠ Màn hình đen"
+        } else {
+            "$evalTxt · $bestTxt"
+        }
         statusText.text = snapshot.statusMessage
+
+        val shouldShowBanner = !isCollapsed && snapshot.isProtectedBlackFrame && windowManager != null
+        val targetVis = if (shouldShowBanner) View.VISIBLE else View.GONE
+        if (blackScreenBanner.visibility != targetVis) {
+            blackScreenBanner.visibility = targetVis
+            refreshLayoutSafe()
+        }
 
         val cfg = settingsStore.settings
         val eloVal = cfg.elo ?: 3200
@@ -259,23 +317,21 @@ class FloatingHudView(
     }
 
     fun avoidBoardOverlap(boardNorm: NormalizedRect, screenH: Int) {
-        if (isCollapsed) return
+        if (isCollapsed || screenH <= 0) return
         val boardTopPx = (boardNorm.top * screenH).toInt()
         val boardBotPx = (boardNorm.bottom * screenH).toInt()
-        val hudY = layoutParams.y
+        val hudY = getHudY()
         val hudH = if (height > 0) height else dp(56)
         val overlaps = !(hudY + hudH <= boardTopPx || hudY >= boardBotPx)
         if (!overlaps) return
 
-        layoutParams.y = if (boardTopPx >= hudH + dp(28)) {
-            (boardTopPx - hudH - dp(18)).coerceAtLeast(dp(24))
+        val minTop = if (windowManager != null) dp(24) else dp(6)
+        val newY = if (boardTopPx >= hudH + minTop + dp(8)) {
+            (boardTopPx - hudH - dp(12)).coerceAtLeast(minTop)
         } else {
-            (boardBotPx + dp(12)).coerceAtMost((screenH - hudH - dp(24)).coerceAtLeast(0))
+            (boardBotPx + dp(10)).coerceAtMost((screenH - hudH - dp(12)).coerceAtLeast(0))
         }
-        try {
-            windowManager.updateViewLayout(this, layoutParams)
-        } catch (_: Exception) {
-        }
+        setHudPosition(getHudX(), newY)
     }
 
     private fun setCollapsed(collapsed: Boolean) {
@@ -285,6 +341,7 @@ class FloatingHudView(
             activeOpeningPickerSide = null
             openingDropdownScroll.visibility = View.GONE
             quickPanel.visibility = View.GONE
+            blackScreenBanner.visibility = View.GONE
             pillRoot.visibility = View.GONE
             bubbleRoot.visibility = View.VISIBLE
             background = null
@@ -451,10 +508,52 @@ class FloatingHudView(
         }
     }
 
+    private fun getHudX(): Int {
+        if (windowLayoutParams != null) return windowLayoutParams.x
+        return (layoutParams as? MarginLayoutParams)?.leftMargin ?: 0
+    }
+
+    private fun getHudY(): Int {
+        if (windowLayoutParams != null) return windowLayoutParams.y
+        return (layoutParams as? MarginLayoutParams)?.topMargin ?: 0
+    }
+
+    private fun setHudPosition(newX: Int, newY: Int) {
+        val wm = windowManager
+        val wlp = windowLayoutParams
+        if (wm != null && wlp != null) {
+            wlp.x = newX
+            wlp.y = newY
+            try {
+                wm.updateViewLayout(this, wlp)
+            } catch (_: Exception) {
+            }
+        } else {
+            val mlp = layoutParams as? MarginLayoutParams ?: return
+            val pView = parent as? View
+            val maxX = if (pView != null && pView.width > dp(48)) {
+                (pView.width - dp(48)).coerceAtLeast(0)
+            } else Int.MAX_VALUE
+            val maxY = if (pView != null && pView.height > dp(48)) {
+                (pView.height - dp(48)).coerceAtLeast(0)
+            } else Int.MAX_VALUE
+            mlp.leftMargin = newX.coerceIn(0, maxX)
+            mlp.topMargin = newY.coerceIn(0, maxY)
+            requestLayout()
+        }
+    }
+
     private fun refreshLayoutSafe() {
-        try {
-            windowManager.updateViewLayout(this, layoutParams)
-        } catch (_: Exception) {
+        val wm = windowManager
+        val wlp = windowLayoutParams
+        if (wm != null && wlp != null) {
+            try {
+                wm.updateViewLayout(this, wlp)
+            } catch (_: Exception) {
+            }
+        } else {
+            requestLayout()
+            invalidate()
         }
     }
 
@@ -478,8 +577,8 @@ class FloatingHudView(
         setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    initX = layoutParams.x
-                    initY = layoutParams.y
+                    initX = getHudX()
+                    initY = getHudY()
                     touchX = event.rawX
                     touchY = event.rawY
                     moved = false
@@ -489,12 +588,7 @@ class FloatingHudView(
                     val dx = event.rawX - touchX
                     val dy = event.rawY - touchY
                     if (abs(dx) > dp(4) || abs(dy) > dp(4)) moved = true
-                    layoutParams.x = initX + dx.toInt()
-                    layoutParams.y = initY + dy.toInt()
-                    try {
-                        windowManager.updateViewLayout(this, layoutParams)
-                    } catch (_: Exception) {
-                    }
+                    setHudPosition(initX + dx.toInt(), initY + dy.toInt())
                     true
                 }
                 MotionEvent.ACTION_UP -> {

@@ -3,6 +3,7 @@ package com.duckchess.live.service
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -19,7 +20,12 @@ class ProjectionRequestActivity : Activity() {
             finish()
             return
         }
-        startActivityForResult(mgr.createScreenCaptureIntent(), REQ_CAPTURE)
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mgr.createScreenCaptureIntent()
+        }
+        startActivityForResult(captureIntent, REQ_CAPTURE)
     }
 
     @Deprecated("Deprecated in Java")

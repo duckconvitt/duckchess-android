@@ -45,6 +45,7 @@ import com.duckchess.live.model.MoveSuggestion
 import com.duckchess.live.model.NormalizedRect
 import com.duckchess.live.overlay.BoardOverlayView
 import com.duckchess.live.overlay.FloatingHudView
+import com.duckchess.live.ui.InAppChessActivity
 import com.duckchess.live.ui.LiveMainActivity
 import com.duckchess.live.vision.BoardDetector
 import com.duckchess.live.vision.DuckVisionEngine
@@ -123,10 +124,18 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private var arrowsTemporarilySuppressed = false
     private var arrowSuppressedOnceForCurrentMove = false
     private var rejectedWithArrowsCount = 0
+    private var consecutiveRejectedLiveFrames = 0
+    private var consecutiveBlackProbes = 0
     private var pendingConfirmFen: String? = null
 
     @Volatile
     private var overlayBaselineRefreshAtMs = 0L
+
+    private val failsafeUnsuppressArrowsRunnable = Runnable {
+        arrowsTemporarilySuppressed = false
+        boardOverlayView?.setArrowsSuppressed(false)
+        boardOverlayView?.nudgeCompositorFlush()
+    }
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
@@ -320,6 +329,11 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 override fun onStopClicked() {
                     stopSelf()
                 }
+
+                override fun onOpenInAppWebClicked() {
+                    InAppChessActivity.launch(this@LiveAnalyzerService, fromService = true)
+                    stopSelf()
+                }
             }
         )
         wm.addView(hud, hParams)
@@ -465,6 +479,9 @@ class LiveAnalyzerService : Service(), SettingsListener {
 
     private fun restoreOverlaysAfterSync() {
         mainHandler.removeCallbacks(failsafeRestoreRunnable)
+        mainHandler.removeCallbacks(failsafeUnsuppressArrowsRunnable)
+        arrowsTemporarilySuppressed = false
+        boardOverlayView?.setArrowsSuppressed(false)
         boardOverlayView?.alpha = 1f
         floatingHudView?.alpha = 1f
         boardOverlayView?.nudgeCompositorFlush()
@@ -536,13 +553,18 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 if (now - lastAutoProbeMs >= 750L) {
                     lastAutoProbeMs = now
                     requestCompositorNudge()
-                    val probe = BoardDetector.locateBoard(bmp)
-                    val curThumb = extractBoardThumb48(bmp)
-                    val prevEval = lastEvaluatedThumb
-                    val moved = curThumb == null || prevEval == null || maxSquareDiff48(prevEval, curThumb) > 2.5f
-                    if (probe != null && (detectedNormRect == null || moved)) {
-                        lastEvaluatedThumb = curThumb
-                        triggerCleanSync(150L)
+                    if (isFrameBlackedOut(bmp)) {
+                        recordBlackFrameObservation(isBlack = true)
+                    } else {
+                        recordBlackFrameObservation(isBlack = false)
+                        val probe = BoardDetector.locateBoard(bmp)
+                        val curThumb = extractBoardThumb48(bmp)
+                        val prevEval = lastEvaluatedThumb
+                        val moved = curThumb == null || prevEval == null || maxSquareDiff48(prevEval, curThumb) > 2.5f
+                        if (probe != null && (detectedNormRect == null || moved)) {
+                            lastEvaluatedThumb = curThumb
+                            triggerCleanSync(150L)
+                        }
                     }
                 }
                 nextDelay = 120L
@@ -651,8 +673,13 @@ class LiveAnalyzerService : Service(), SettingsListener {
         arrowsTemporarilySuppressed = false
         arrowSuppressedOnceForCurrentMove = false
         rejectedWithArrowsCount = 0
+        consecutiveRejectedLiveFrames = 0
         overlayBaselineRefreshAtMs = 0L
         pendingConfirmFen = null
+        mainHandler.post {
+            mainHandler.removeCallbacks(failsafeUnsuppressArrowsRunnable)
+            boardOverlayView?.setArrowsSuppressed(false)
+        }
     }
 
     private fun suppressOverlayArrowsForCleanRead() {
@@ -660,17 +687,103 @@ class LiveAnalyzerService : Service(), SettingsListener {
         arrowsTemporarilySuppressed = true
         hideOverlaysUntilMs = System.currentTimeMillis() + 80L
         mainHandler.post {
+            mainHandler.removeCallbacks(failsafeUnsuppressArrowsRunnable)
             boardOverlayView?.setArrowsSuppressed(true)
             boardOverlayView?.nudgeCompositorFlush()
+            mainHandler.postDelayed(failsafeUnsuppressArrowsRunnable, 650L)
         }
     }
 
     private fun restoreSuppressedArrowsIfUnchanged() {
-        if (!arrowsTemporarilySuppressed) return
+        mainHandler.removeCallbacks(failsafeUnsuppressArrowsRunnable)
+        if (!arrowsTemporarilySuppressed) {
+            mainHandler.post { boardOverlayView?.setArrowsSuppressed(false) }
+            return
+        }
         arrowsTemporarilySuppressed = false
         mainHandler.post {
             boardOverlayView?.setArrowsSuppressed(false)
             boardOverlayView?.nudgeCompositorFlush()
+        }
+    }
+
+    /**
+     * Detects when an external app (e.g. native Chess.com Android APK) enforces FLAG_SECURE
+     * or Android 14 single-app projection goes blank, causing SurfaceFlinger to deliver
+     * an all-black (#000000) VirtualDisplay frame outside our own FloatingHudView region.
+     */
+    private fun isFrameBlackedOut(bmp: Bitmap): Boolean {
+        val bw = bmp.width
+        val bh = bmp.height
+        if (bw < 64 || bh < 64) return false
+
+        val hud = floatingHudView
+        val hp = hudParams
+        var hudL = -1
+        var hudT = -1
+        var hudR = -1
+        var hudB = -1
+        if (hud != null && hp != null && hud.visibility == View.VISIBLE && hud.alpha > 0.05f &&
+            realScreenW > 0 && realScreenH > 0
+        ) {
+            val hw = if (hud.width > 0) hud.width else 480
+            val hh = if (hud.height > 0) hud.height else 160
+            hudL = ((hp.x - 16).toFloat() / realScreenW * bw).toInt()
+            hudT = ((hp.y - 16).toFloat() / realScreenH * bh).toInt()
+            hudR = ((hp.x + hw + 16).toFloat() / realScreenW * bw).toInt()
+            hudB = ((hp.y + hh + 16).toFloat() / realScreenH * bh).toInt()
+        }
+
+        var validSamples = 0
+        var blackSamples = 0
+        val cols = 10
+        val rows = 14
+        for (ry in 0 until rows) {
+            val py = ((0.10f + 0.80f * (ry / (rows - 1f))) * bh).toInt().coerceIn(0, bh - 1)
+            for (cx in 0 until cols) {
+                val px = ((0.08f + 0.84f * (cx / (cols - 1f))) * bw).toInt().coerceIn(0, bw - 1)
+                if (px in hudL..hudR && py in hudT..hudB) continue
+                validSamples++
+                val c = bmp.getPixel(px, py)
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                if (r <= 8 && g <= 8 && b <= 8) {
+                    blackSamples++
+                }
+            }
+        }
+        return validSamples >= 35 && blackSamples >= (validSamples * 0.96f).toInt()
+    }
+
+    private fun recordBlackFrameObservation(isBlack: Boolean) {
+        if (isBlack) {
+            consecutiveBlackProbes++
+            if (consecutiveBlackProbes >= 2 && !LiveStateRepository.current.isProtectedBlackFrame) {
+                mainHandler.post {
+                    LiveStateRepository.update {
+                        it.copy(
+                            isProtectedBlackFrame = true,
+                            statusMessage = "App cờ chặn quay màn hình — bấm 🌐 Mở Web Cờ"
+                        )
+                    }
+                    floatingHudView?.render(LiveStateRepository.current)
+                }
+            }
+        } else {
+            val wasProtected = LiveStateRepository.current.isProtectedBlackFrame
+            consecutiveBlackProbes = 0
+            if (wasProtected) {
+                mainHandler.post {
+                    LiveStateRepository.update {
+                        it.copy(
+                            isProtectedBlackFrame = false,
+                            statusMessage = if (hasValidBoardSync) it.statusMessage else "Đang tự tìm bàn cờ — hãy mở ván cờ…"
+                        )
+                    }
+                    floatingHudView?.render(LiveStateRepository.current)
+                }
+            }
         }
     }
 
@@ -681,14 +794,24 @@ class LiveAnalyzerService : Service(), SettingsListener {
             val wasSynced = hasValidBoardSync
 
             resetLiveTrackingCache()
-            val rect = resolveBoardRect(bmp)
+            val frameBlack = isFrameBlackedOut(bmp)
+            recordBlackFrameObservation(frameBlack)
+            val rect = if (frameBlack) null else resolveBoardRect(bmp)
             if (rect == null) {
                 hasValidBoardSync = false
                 detectedNormRect = null
+                val blocked = frameBlack || LiveStateRepository.current.isProtectedBlackFrame
                 mainHandler.post {
                     restoreOverlaysAfterSync()
                     LiveStateRepository.update {
-                        it.copy(statusMessage = "Đang tự tìm bàn cờ — hãy mở ván cờ…")
+                        it.copy(
+                            isProtectedBlackFrame = blocked,
+                            statusMessage = if (blocked) {
+                                "App cờ chặn quay màn hình — bấm 🌐 Mở Web Cờ"
+                            } else {
+                                "Đang tự tìm bàn cờ — hãy mở ván cờ…"
+                            }
+                        )
                     }
                     floatingHudView?.render(LiveStateRepository.current)
                 }
@@ -850,6 +973,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
         ) {
             pendingConfirmFen = null
             rejectedWithArrowsCount = 0
+            consecutiveRejectedLiveFrames = 0
             needsFollowUpCheck = false
             lastEvaluatedThumb = curThumb
             if (arrowsTemporarilySuppressed) {
@@ -882,6 +1006,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
             ) {
                 pendingConfirmFen = null
                 rejectedWithArrowsCount = 0
+                consecutiveRejectedLiveFrames = 0
                 needsFollowUpCheck = false
                 lastEvaluatedThumb = curThumb
                 if (arrowsTemporarilySuppressed) {
@@ -926,6 +1051,8 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 pendingConfirmFen = null
                 needsFollowUpCheck = false
                 rejectedWithArrowsCount = 0
+                consecutiveRejectedLiveFrames = 0
+                recordBlackFrameObservation(false)
                 lastEvaluatedThumb = curThumb
                 if (arrowsTemporarilySuppressed) {
                     restoreSuppressedArrowsIfUnchanged()
@@ -943,6 +1070,8 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 arrowsTemporarilySuppressed = false
                 arrowSuppressedOnceForCurrentMove = false
                 rejectedWithArrowsCount = 0
+                consecutiveRejectedLiveFrames = 0
+                recordBlackFrameObservation(false)
                 lastEvaluatedThumb = curThumb
                 staticSinceMs = nowMs
                 publishPositionUpdate(norm, "Đã nhận ${res.lastMoveSan ?: res.lastMoveUci ?: ""}")
@@ -952,7 +1081,19 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 // REJECTED or AMBIGUOUS
                 pendingConfirmFen = null
                 needsFollowUpCheck = true
+                consecutiveRejectedLiveFrames++
                 requestCompositorNudge()
+
+                if (isFrameBlackedOut(bmp)) {
+                    recordBlackFrameObservation(true)
+                    hasValidBoardSync = false
+                    detectedNormRect = null
+                    mainHandler.post {
+                        boardOverlayView?.setBoardNormRect(null)
+                    }
+                    return
+                }
+
                 val obsPos = ChessPosition.fromFen("${rec.boardFen} w - - 0 1")
                 val isPlausible = obsPos != null &&
                     obsPos.isPlausiblePieceCounts() &&
@@ -965,7 +1106,10 @@ class LiveAnalyzerService : Service(), SettingsListener {
                         rejectedWithArrowsCount = 0
                         suppressOverlayArrowsForCleanRead()
                     }
-                } else if (gameTracker.shouldAutoResync(rec.boardFen, isPlausible, nowMs)) {
+                } else if (gameTracker.shouldAutoResync(rec.boardFen, isPlausible, nowMs) ||
+                    consecutiveRejectedLiveFrames >= 7
+                ) {
+                    consecutiveRejectedLiveFrames = 0
                     triggerCleanSync(130L)
                 }
             }
@@ -1277,6 +1421,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
             it.copy(
                 serviceRunning = false,
                 hasProjection = false,
+                isProtectedBlackFrame = false,
                 statusMessage = "Đã dừng theo dõi trực tiếp"
             )
         }
