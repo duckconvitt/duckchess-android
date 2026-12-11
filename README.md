@@ -24,6 +24,7 @@
 1. Vào mục **[Releases (Bản phát hành mới nhất)](https://github.com/duckconvitt/duckchess-android/releases/latest)** và tải file **`duckchess-live.apk`**.
 2. Cài đặt lên mọi điện thoại Android (Android 7.0 – Android 15+, gói Universal siêu nhẹ `~3.5 MB` tương thích mọi kiến trúc chip `arm64`, `armv7`, `x86_64`) hoặc kéo thả trực tiếp file `.apk` vào giả lập **BlueStacks / LDPlayer**.
 3. Mở **duckchess** → cấp quyền **Hiển thị trên ứng dụng khác (Overlay)** → bấm **▶ Bật Theo Dõi Trực Tiếp** → chuyển sang app cờ bất kỳ (Chess.com, Lichess, Checkmate!...) và chơi ngay ở màn hình dọc!
+4. **Mẹo để nhận diện mượt 100%**: Khi điện thoại hỏi quyền quay màn hình hãy chọn **"Toàn bộ màn hình"** (không chọn *"Một ứng dụng"*), ưu tiên để **bàn cờ & quân cờ mặc định** và đóng gọn bảng cài đặt `⚙` để không che bàn cờ *(nếu app cờ chặn chụp màn hình khi đấu online, hãy mở chơi cờ trên trình duyệt **Chrome**)*.
 
 ---
 
