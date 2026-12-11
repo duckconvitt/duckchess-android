@@ -9,8 +9,6 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    env:
-      DUCKCHESS_SKIP_JNI_FETCH: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,7 +20,7 @@ jobs:
           java-version: "21"
           cache: gradle
 
-      - name: Run Unit Tests & Lint Vital Check
+      - name: Run Unit Tests & Build Universal Release APK
         run: |
           chmod +x ./gradlew
-          ./gradlew testDebugUnitTest compileReleaseKotlin --no-daemon
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon

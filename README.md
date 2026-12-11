@@ -2,14 +2,14 @@
 
 <img src="app/src/main/res/drawable-nodpi/duckchess_logo.png" alt="duckchess logo" width="96" />
 
-# duckchess — Android Live Analyzer (`v2.0`)
+# duckchess — Android Live Analyzer (`v2.1`)
 
 **Trợ lý phân tích cờ vua trực tiếp theo thời gian thực trên mọi máy Android & giả lập (BlueStacks / LDPlayer)**
 
 ![Platform](https://img.shields.io/badge/Platform-Android%207.0--15%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![Language](https://img.shields.io/badge/Kotlin-1.9%2B-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
-![Engine](https://img.shields.io/badge/Engine-Stockfish%20Native%20NNUE-black?style=flat-square)
-![Release](https://img.shields.io/badge/Version-v2.0-D9FF61?style=flat-square)
+![Engine](https://img.shields.io/badge/Engine-Stockfish%20WASM%20Universal-black?style=flat-square)
+![Release](https://img.shields.io/badge/Version-v2.1-D9FF61?style=flat-square)
 
 </div>
 
@@ -22,7 +22,7 @@
 ## Tải về & Cài đặt nhanh (`duckchess-live.apk`)
 
 1. Vào mục **[Releases (Bản phát hành mới nhất)](https://github.com/duckconvitt/duckchess-android/releases/latest)** và tải file **`duckchess-live.apk`**.
-2. Cài đặt lên điện thoại Android (Android 7.0 – Android 15+, hỗ trợ cả chip `arm64-v8a` & `armeabi-v7a`) hoặc kéo thả trực tiếp file `.apk` vào giả lập **BlueStacks / LDPlayer**.
+2. Cài đặt lên mọi điện thoại Android (Android 7.0 – Android 15+, gói Universal siêu nhẹ `~3.5 MB` tương thích mọi kiến trúc chip `arm64`, `armv7`, `x86_64`) hoặc kéo thả trực tiếp file `.apk` vào giả lập **BlueStacks / LDPlayer**.
 3. Mở **duckchess** → cấp quyền **Hiển thị trên ứng dụng khác (Overlay)** → bấm **▶ Bật Theo Dõi Trực Tiếp** → chuyển sang app cờ bất kỳ (Chess.com, Lichess, Checkmate!...) và chơi ngay ở màn hình dọc!
 
 ---
@@ -46,6 +46,6 @@ Yêu cầu: **JDK 17–21** và **Android SDK (`compileSdk 35`)**.
 # Chạy toàn bộ 21 bộ kiểm thử JUnit (Vision, Premove, Mid-game Sync & Alien Gambit)
 ./gradlew testDebugUnitTest
 
-# Đóng gói APK Release (Gradle sẽ tự động tải libstockfish.so từ Release v2.0 nếu máy chưa có sẵn)
+# Đóng gói APK Release Universal (~3.5 MB, tương thích mọi dòng máy Android 7.0 – 15+)
 ./gradlew assembleRelease
 ```

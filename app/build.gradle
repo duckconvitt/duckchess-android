@@ -1,5 +1,3 @@
-import java.util.zip.ZipFile
-
 plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
@@ -22,9 +20,9 @@ android {
     defaultConfig {
         applicationId "com.duckchess.live"
         minSdk 24
-        targetSdk 35
-        versionCode 20
-        versionName "2.0"
+        targetSdk 34
+        versionCode 21
+        versionName "2.1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -35,6 +33,9 @@ android {
                 storePassword(System.getenv("DUCKCHESS_KEYSTORE_PASSWORD") ?: keystoreProps.getProperty("storePassword", ""))
                 keyAlias(System.getenv("DUCKCHESS_KEY_ALIAS") ?: keystoreProps.getProperty("keyAlias", ""))
                 keyPassword(System.getenv("DUCKCHESS_KEY_PASSWORD") ?: keystoreProps.getProperty("keyPassword", ""))
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
             }
         }
     }
@@ -59,60 +60,9 @@ android {
         jvmTarget = '17'
     }
 
-    packaging {
-        jniLibs {
-            useLegacyPackaging = true
-        }
-    }
-
     testOptions {
         unitTests.returnDefaultValues = true
     }
-}
-
-// Automatically fetches & extracts Stockfish Android NNUE binaries from GitHub Releases on fresh clones
-tasks.register("ensureStockfishJniLibs") {
-    def abis = ["arm64-v8a", "armeabi-v7a"]
-    def jniRoot = file("src/main/jniLibs")
-    def releaseApkUrl = "https://github.com/duckconvitt/duckchess-android/releases/download/v2.0/duckchess-live.apk"
-
-    doLast {
-        def missing = abis.findAll { abi -> !new File(jniRoot, "${abi}/libstockfish.so").exists() }
-        if (missing.isEmpty()) {
-            return
-        }
-        if (System.getenv("DUCKCHESS_SKIP_JNI_FETCH") == "1") {
-            logger.lifecycle("Skipping Stockfish JNI auto-fetch (DUCKCHESS_SKIP_JNI_FETCH=1).")
-            return
-        }
-
-        def cacheApk = new File(buildDir, "stockfish-cache/duckchess-live.apk")
-        if (!cacheApk.exists()) {
-            cacheApk.parentFile.mkdirs()
-            logger.lifecycle("Downloading Stockfish Android binaries from ${releaseApkUrl} ...")
-            new URL(releaseApkUrl).withInputStream { ins ->
-                cacheApk.withOutputStream { outs -> outs << ins }
-            }
-        }
-
-        new ZipFile(cacheApk).withCloseable { zip ->
-            missing.each { abi ->
-                def entry = zip.getEntry("lib/${abi}/libstockfish.so")
-                if (entry != null) {
-                    def outSo = new File(jniRoot, "${abi}/libstockfish.so")
-                    outSo.parentFile.mkdirs()
-                    zip.getInputStream(entry).withCloseable { ins ->
-                        outSo.withOutputStream { outs -> outs << ins }
-                    }
-                    logger.lifecycle("Extracted ${outSo} (${outSo.length()} bytes)")
-                }
-            }
-        }
-    }
-}
-
-tasks.named("preBuild").configure {
-    dependsOn("ensureStockfishJniLibs")
 }
 
 dependencies {

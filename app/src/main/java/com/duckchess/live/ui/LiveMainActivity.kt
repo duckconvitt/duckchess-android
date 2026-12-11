@@ -130,7 +130,7 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             setTypeface(null, Typeface.BOLD)
         })
         titleCol.addView(TextView(this).apply {
-            text = "ANDROID LIVE ANALYZER · v2.0 (AUTO)"
+            text = "ANDROID LIVE ANALYZER · v2.1 (AUTO)"
             setTextColor(Color.parseColor("#8FA17D"))
             textSize = 10.5f
             letterSpacing = 0.08f
