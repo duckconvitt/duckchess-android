@@ -25,12 +25,92 @@ object BoardDetector {
         fun toRect(): Rect = Rect(left, top, left + size, top + size)
     }
 
-    fun locateBoard(bitmap: Bitmap): DetectedRegion? {
+    fun locateBoard(bitmap: Bitmap, reusablePixels: IntArray? = null): DetectedRegion? {
         val w = bitmap.width
         val h = bitmap.height
-        val pixels = IntArray(w * h)
+        val pixels = if (reusablePixels != null && reusablePixels.size >= w * h) {
+            reusablePixels
+        } else {
+            IntArray(w * h)
+        }
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
         return locateBoard(pixels, w, h)
+    }
+
+    /**
+     * Fast-path ROI verification (~1ms): checks if a previously detected board rect still
+     * holds strong 8x8 checkerboard parity and grid harmonics before running full-screen scan.
+     */
+    fun verifyCachedRegion(
+        pixels: IntArray,
+        origW: Int,
+        origH: Int,
+        leftNorm: Float,
+        topNorm: Float,
+        sizeNorm: Float
+    ): DetectedRegion? {
+        if (origW < 160 || origH < 160 || pixels.size < origW * origH) return null
+        val size0 = (sizeNorm * origW).roundToInt()
+        if (size0 < 120 || size0 > min(origW, origH)) return null
+        val left0 = (leftNorm * origW).roundToInt().coerceIn(0, origW - size0)
+        val top0 = (topNorm * origH).roundToInt().coerceIn(0, origH - size0)
+
+        val cell = size0 / 8f
+        val inset = max(2, (cell * 0.16f).roundToInt())
+        val lr = FloatArray(32); val lg = FloatArray(32); val lb = FloatArray(32)
+        val dr = FloatArray(32); val dg = FloatArray(32); val db = FloatArray(32)
+        var li = 0
+        var di = 0
+
+        for (r in 0 until 8) {
+            val y1 = (top0 + r * cell + inset).roundToInt().coerceIn(0, origH - 1)
+            val y2 = (top0 + (r + 1) * cell - inset).roundToInt().coerceIn(y1 + 1, origH)
+            for (c in 0 until 8) {
+                val x1 = (left0 + c * cell + inset).roundToInt().coerceIn(0, origW - 1)
+                val x2 = (left0 + (c + 1) * cell - inset).roundToInt().coerceIn(x1 + 1, origW)
+                val stepY = max(1, (y2 - y1) / 4)
+                val stepX = max(1, (x2 - x1) / 4)
+                var sr = 0f; var sg = 0f; var sb = 0f; var cnt = 0
+                var yy = y1
+                while (yy < y2) {
+                    val rowOff = yy * origW
+                    var xx = x1
+                    while (xx < x2) {
+                        val px = pixels[rowOff + xx]
+                        sr += (px shr 16) and 0xFF
+                        sg += (px shr 8) and 0xFF
+                        sb += px and 0xFF
+                        cnt++
+                        xx += stepX
+                    }
+                    yy += stepY
+                }
+                val denom = max(1, cnt).toFloat()
+                if (((r + c) and 1) == 0) {
+                    lr[li] = sr / denom; lg[li] = sg / denom; lb[li] = sb / denom; li++
+                } else {
+                    dr[di] = sr / denom; dg[di] = sg / denom; db[di] = sb / denom; di++
+                }
+            }
+        }
+
+        val fc0 = median32(lr); val fc1 = median32(lg); val fc2 = median32(lb)
+        val sc0 = median32(dr); val sc1 = median32(dg); val sc2 = median32(db)
+        val between = sqrt((fc0 - sc0) * (fc0 - sc0) + (fc1 - sc1) * (fc1 - sc1) + (fc2 - sc2) * (fc2 - sc2))
+        if (between < 16.0f) return null
+
+        val d0 = FloatArray(32)
+        val d1 = FloatArray(32)
+        for (i in 0 until 32) {
+            d0[i] = sqrt((lr[i] - fc0) * (lr[i] - fc0) + (lg[i] - fc1) * (lg[i] - fc1) + (lb[i] - fc2) * (lb[i] - fc2))
+            d1[i] = sqrt((dr[i] - sc0) * (dr[i] - sc0) + (dg[i] - sc1) * (dg[i] - sc1) + (db[i] - sc2) * (db[i] - sc2))
+        }
+        d0.sort(); d1.sort()
+        val wComb = 0.5f * (0.5f * (d0[15] + d0[16]) + 0.5f * (d1[15] + d1[16]))
+        val raw = between / (5.0f + wComb)
+        if (raw < 1.55f) return null
+
+        return DetectedRegion(left0, top0, size0, raw)
     }
 
     fun locateBoard(pixels: IntArray, origW: Int, origH: Int): DetectedRegion? {

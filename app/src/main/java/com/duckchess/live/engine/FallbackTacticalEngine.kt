@@ -53,7 +53,8 @@ class FallbackTacticalEngine {
                 san = pos.toSan(mv),
                 evaluation = eval,
                 depth = depth,
-                pv = listOf(mv.uci())
+                pv = listOf(mv.uci()),
+                pvSan = pos.formatPvSan(listOf(mv.uci()), 4)
             )
         }
 
@@ -65,7 +66,9 @@ class FallbackTacticalEngine {
             bestSan = best?.san,
             evaluation = best?.evaluation,
             depth = depth,
-            suggestions = suggestions
+            suggestions = suggestions,
+            pvLines = lines,
+            engineBackend = "Tactical Fallback"
         )
     }
 

@@ -1,12 +1,31 @@
 package com.duckchess.live.model
 
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.exp
 
 enum class MoveCategory(val wireName: String) {
     BRILLIANT("brilliant"),
     BEST("best"),
     GOOD("good"),
     PREMOVE("premove");
+}
+
+enum class PlayedMoveQuality(
+    val viLabel: String,
+    val badge: String,
+    val colorHex: String
+) {
+    BOOK("Sách khai cuộc", "📖", "#9AB37E"),
+    BRILLIANT("Thiên tài", "!!", "#26C2A3"),
+    GREAT("Xuất sắc", "!", "#5C8BB0"),
+    BEST("Tốt nhất", "★", "#81B64C"),
+    EXCELLENT("Rất tốt", "✓", "#96BC4B"),
+    GOOD("Khá", "✓", "#A5B09B"),
+    INACCURACY("Thiếu chính xác", "?!", "#F7C631"),
+    MISTAKE("Sai lầm", "?", "#E6912C"),
+    BLUNDER("Blunder", "??", "#FA412D");
+
+    fun isError(): Boolean = this == INACCURACY || this == MISTAKE || this == BLUNDER
 }
 
 enum class EvalType {
@@ -36,10 +55,26 @@ data class EvalScore(
             return if (value >= 0) 0.98f else 0.02f
         }
         val clamped = value.coerceIn(-1000, 1000).toDouble()
-        return (1.0 / (1.0 + kotlin.math.exp(-clamped / 250.0))).toFloat().coerceIn(0.02f, 0.98f)
+        return (1.0 / (1.0 + exp(-clamped / 250.0))).toFloat().coerceIn(0.02f, 0.98f)
     }
 
     fun whitePercent(): Int = (whiteFraction() * 100f).toInt().coerceIn(2, 98)
+
+    /**
+     * Lichess-calibrated expected winning percentage for White (0..100).
+     */
+    fun whiteWinPercent(): Double {
+        if (type == EvalType.MATE) {
+            return if (value >= 0) 100.0 else 0.0
+        }
+        val clamped = value.coerceIn(-1500, 1500).toDouble()
+        return 50.0 + 50.0 * (2.0 / (1.0 + exp(-0.00368208 * clamped)) - 1.0)
+    }
+
+    fun winPercentFor(white: Boolean): Double {
+        val w = whiteWinPercent()
+        return if (white) w else (100.0 - w)
+    }
 }
 
 data class MoveSuggestion(
@@ -49,7 +84,9 @@ data class MoveSuggestion(
     val evaluation: EvalScore? = null,
     val depth: Int = 0,
     val lossCp: Int = 0,
-    val reason: String? = null
+    val reason: String? = null,
+    val pvUci: List<String> = emptyList(),
+    val pvSan: String = ""
 )
 
 data class EngineLine(
@@ -58,7 +95,22 @@ data class EngineLine(
     val san: String,
     val evaluation: EvalScore?,
     val depth: Int,
-    val pv: List<String>
+    val pv: List<String>,
+    val pvSan: String = ""
+)
+
+data class MoveRecord(
+    val ply: Int,
+    val moveNumber: Int,
+    val whiteMoved: Boolean,
+    val uci: String,
+    val san: String,
+    val fenBefore: String,
+    val fenAfter: String,
+    val evalBefore: EvalScore? = null,
+    val evalAfter: EvalScore? = null,
+    val quality: PlayedMoveQuality? = null,
+    val cpLoss: Int = 0
 )
 
 data class AnalysisSnapshot(
@@ -68,7 +120,9 @@ data class AnalysisSnapshot(
     val evaluation: EvalScore?,
     val depth: Int,
     val suggestions: List<MoveSuggestion>,
-    val isPremove: Boolean = false
+    val isPremove: Boolean = false,
+    val pvLines: List<EngineLine> = emptyList(),
+    val engineBackend: String = "Stockfish"
 )
 
 data class NormalizedRect(
@@ -81,6 +135,20 @@ data class NormalizedRect(
     fun height(): Float = (bottom - top).coerceAtLeast(0f)
 }
 
+enum class WittyMood(val tag: String, val accentHex: String, val bgHex: String) {
+    HYPE("👽 ALIEN HYPE", "#26C2A3", "#102822"),
+    WINNING("🛸 ÁP ĐẢO", "#D9FF61", "#1E2912"),
+    ROAST("💀 TOANG RỒI", "#FA412D", "#331515"),
+    WARNING("😬 CẨN THẬN", "#F7C631", "#2B2412"),
+    ANALYZE("🧠 NHẬN XÉT", "#9AB37E", "#182014");
+}
+
+data class WittyComment(
+    val mood: WittyMood,
+    val headline: String,
+    val message: String
+)
+
 data class LiveSettings(
     val elo: Int? = null, // null = Max strength, else 1320..3190
     val movetimeMs: Int = 400,
@@ -90,6 +158,9 @@ data class LiveSettings(
     val arrowOpacityPercent: Int = 88,
     val showOverlayArrows: Boolean = true,
     val showOverlayEvalBar: Boolean = true,
+    val showReplyArrow: Boolean = true,
+    val showBlunderAlerts: Boolean = true,
+    val showWittyCommentary: Boolean = true,
     val inAppChessUrl: String = "https://www.chess.com/play/online"
 )
 
@@ -100,13 +171,26 @@ data class LiveStatusSnapshot(
     val isProtectedBlackFrame: Boolean = false,
     val fen: String = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
     val boardFen: String = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
+    val startingFen: String = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
     val orientation: String = "white",
     val whiteToMove: Boolean = true,
     val fullmoveNumber: Int = 1,
     val lastMoveUci: String? = null,
+    val lastMoveSan: String? = null,
+    val lastMoveQuality: PlayedMoveQuality? = null,
+    val lastMoveCpLoss: Int = 0,
     val checkSquare: String? = null,
     val statusMessage: String = "Mở Web Cờ trong app hoặc bật Khung nổi để phân tích trực tiếp",
+    val alertMessage: String? = null,
+    val wittyComment: WittyComment? = WittyComment(
+        mood = WittyMood.ANALYZE,
+        headline = "👽 Witty_Alien sẵn sàng!",
+        message = "Mở bàn cờ hoặc dán FEN/PGN để tôi soi thế cờ & gợi ý thí quân chuẩn Alien Gambit!"
+    ),
     val analysis: AnalysisSnapshot? = null,
+    val moveHistory: List<MoveRecord> = emptyList(),
+    val whiteAccuracy: Int? = null,
+    val blackAccuracy: Int? = null,
     val learnedThemeCount: Int = 0,
     val boardNormRect: NormalizedRect? = null
 )

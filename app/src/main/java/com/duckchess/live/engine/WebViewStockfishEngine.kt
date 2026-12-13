@@ -107,7 +107,7 @@ class WebViewStockfishEngine(private val context: Context) {
             return false
         }
 
-        sendCommand("setoption name Hash value 16")
+        sendCommand("setoption name Hash value 24")
         sendCommand("isready")
         while (System.currentTimeMillis() < deadline) {
             val line = pollLine(400L) ?: continue

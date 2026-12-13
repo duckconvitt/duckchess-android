@@ -572,6 +572,103 @@ class ChessPosition private constructor(
         return sb.toString()
     }
 
+    /**
+     * Parses a SAN token (e.g., "Nf3", "O-O", "exd5", "e8=Q+", "Nbd7") against legal moves.
+     */
+    fun parseSanMove(rawSan: String): Move? {
+        var s = rawSan.trim()
+            .replace("0-0-0", "O-O-O")
+            .replace("0-0", "O-O")
+        while (s.isNotEmpty() && s.last() in "+#!?") {
+            s = s.dropLast(1)
+        }
+        if (s.isEmpty()) return null
+
+        val legal = legalMoves()
+        if (s == "O-O" || s == "O-O-O") {
+            val targetFile = if (s == "O-O") 6 else 2
+            return legal.firstOrNull { mv ->
+                board[mv.from].lowercaseChar() == 'k' &&
+                    abs((mv.to and 7) - (mv.from and 7)) == 2 &&
+                    (mv.to and 7) == targetFile
+            }
+        }
+
+        // Exact UCI fallback if someone passed "e2e4"
+        if (s.length in 4..5 && s[0] in 'a'..'h' && s[1] in '1'..'8' && s[2] in 'a'..'h' && s[3] in '1'..'8') {
+            parseUciMove(s)?.let { return it }
+        }
+
+        var promo = '\u0000'
+        val eqIdx = s.indexOf('=')
+        if (eqIdx >= 0 && eqIdx + 1 < s.length) {
+            promo = s[eqIdx + 1].lowercaseChar()
+            s = s.substring(0, eqIdx)
+        } else if (s.length >= 3 && s.last().lowercaseChar() in "qrbn" && s[s.length - 2] in '1'..'8') {
+            promo = s.last().lowercaseChar()
+            s = s.dropLast(1)
+        }
+
+        if (s.length < 2) return null
+        val pieceKind = if (s[0] in "KQRBN") {
+            val k = s[0].lowercaseChar()
+            s = s.substring(1)
+            k
+        } else {
+            'p'
+        }
+
+        s = s.replace("x", "")
+        if (s.length < 2) return null
+        val destStr = s.takeLast(2)
+        val destSq = parseSquare(destStr)
+        if (destSq < 0) return null
+
+        val disambig = s.dropLast(2)
+        var reqFile = -1
+        var reqRank = -1
+        for (ch in disambig) {
+            when (ch) {
+                in 'a'..'h' -> reqFile = ch - 'a'
+                in '1'..'8' -> reqRank = ch - '1'
+            }
+        }
+
+        return legal.firstOrNull { mv ->
+            board[mv.from].lowercaseChar() == pieceKind &&
+                mv.to == destSq &&
+                mv.promotion == promo &&
+                (reqFile < 0 || (mv.from and 7) == reqFile) &&
+                (reqRank < 0 || (mv.from shr 3) == reqRank)
+        }
+    }
+
+    /**
+     * Converts a UCI PV list into a compact numbered SAN preview string (e.g. "1. Nf3 Nc6 2. Bb5").
+     */
+    fun formatPvSan(pvUci: List<String>, maxPlies: Int = 6): String {
+        if (pvUci.isEmpty()) return ""
+        val sb = StringBuilder()
+        var cur = this
+        var count = 0
+        for (uci in pvUci) {
+            if (count >= maxPlies) break
+            val mv = cur.parseUciMove(uci) ?: break
+            val san = cur.toSan(mv)
+            if (sb.isNotEmpty()) sb.append(' ')
+            if (cur.whiteToMove) {
+                sb.append(cur.fullmoveNumber).append(". ").append(san)
+            } else if (count == 0) {
+                sb.append(cur.fullmoveNumber).append("... ").append(san)
+            } else {
+                sb.append(san)
+            }
+            cur = cur.applyMove(mv)
+            count++
+        }
+        return sb.toString()
+    }
+
     private fun checkSuffix(after: ChessPosition): String {
         if (!after.isInCheck(after.whiteToMove)) return ""
         return if (after.legalMoves().isEmpty()) "#" else "+"
