@@ -52,6 +52,10 @@ class FloatingHudView(
     private val pillRoot: LinearLayout
     private val blackScreenBanner: TextView
     private val blunderAlertBanner: TextView
+    private val wittyCoachCard: LinearLayout
+    private val wittyCoachAvatar: ImageView
+    private val wittyCoachHeadline: TextView
+    private val wittyCoachMessage: TextView
     private val bubbleRoot: LinearLayout
     private lateinit var quickPanel: LinearLayout
     private val summaryText: TextView
@@ -62,6 +66,7 @@ class FloatingHudView(
     private val arrowsCb: CheckBox
     private val evalBarCb: CheckBox
     private val replyArrowCb: CheckBox
+    private val wittyCb: CheckBox
     private val whiteOpeningBtn: TextView
     private val blackOpeningBtn: TextView
     private lateinit var openingDropdownScroll: ScrollView
@@ -177,6 +182,58 @@ class FloatingHudView(
             }
         )
 
+        // 1d. Witty_Alien Live Coach & Board Commentary Bubble
+        wittyCoachCard = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(7), dp(5), dp(8), dp(5))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#182014"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#475736"))
+            }
+        }
+        wittyCoachAvatar = ImageView(context).apply {
+            setImageResource(R.drawable.duckchess_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#0F120D"))
+                setStroke(dp(2), Color.parseColor("#9AB37E"))
+            }
+        }
+        wittyCoachCard.addView(wittyCoachAvatar, LayoutParams(dp(34), dp(34)).apply {
+            marginEnd = dp(7)
+        })
+        val coachTextCol = LinearLayout(context).apply {
+            orientation = VERTICAL
+        }
+        wittyCoachHeadline = TextView(context).apply {
+            text = "👽 Witty_Alien"
+            setTextColor(Color.parseColor("#D9FF61"))
+            textSize = 10.2f
+            paint.isFakeBoldText = true
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        wittyCoachMessage = TextView(context).apply {
+            text = "Đang quan sát bàn cờ…"
+            setTextColor(Color.parseColor("#E6ECE0"))
+            textSize = 9.8f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        coachTextCol.addView(wittyCoachHeadline)
+        coachTextCol.addView(wittyCoachMessage)
+        wittyCoachCard.addView(coachTextCol, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        addView(
+            wittyCoachCard,
+            LayoutParams(dp(240), LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+            }
+        )
+
         // 2. Quick Settings Popover (Elo + Toggles — 100% auto orientation & board region)
         quickPanel = LinearLayout(context).apply {
             orientation = VERTICAL
@@ -253,6 +310,17 @@ class FloatingHudView(
         }
         togglesRow.addView(replyArrowCb)
         quickPanel.addView(togglesRow)
+
+        wittyCb = CheckBox(context).apply {
+            text = "👽 Bình luận Witty_Alien"
+            isChecked = initSettings.showWittyCommentary
+            setTextColor(Color.parseColor("#D9FF61"))
+            textSize = 11f
+            setOnCheckedChangeListener { _, checked ->
+                settingsStore.update { it.copy(showWittyCommentary = checked) }
+            }
+        }
+        quickPanel.addView(wittyCb)
 
         pvCompactText = TextView(context).apply {
             text = "Multi-PV: -"
@@ -384,13 +452,36 @@ class FloatingHudView(
             refreshLayoutSafe()
         }
 
+        val cfg = settingsStore.settings
+        val comment = snapshot.wittyComment
+        val showCoach = !isCollapsed && cfg.showWittyCommentary && !shouldShowBanner && comment != null
+        val coachVis = if (showCoach) View.VISIBLE else View.GONE
+        if (showCoach && comment != null) {
+            wittyCoachHeadline.text = comment.headline
+            wittyCoachHeadline.setTextColor(Color.parseColor(comment.mood.accentHex))
+            wittyCoachMessage.text = comment.message
+            wittyCoachCard.background = GradientDrawable().apply {
+                setColor(Color.parseColor(comment.mood.bgHex))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor(comment.mood.accentHex))
+            }
+            wittyCoachAvatar.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#0F120D"))
+                setStroke(dp(2), Color.parseColor(comment.mood.accentHex))
+            }
+        }
+        if (wittyCoachCard.visibility != coachVis) {
+            wittyCoachCard.visibility = coachVis
+            refreshLayoutSafe()
+        }
+
         val pvSummary = snapshot.analysis?.pvLines?.take(3)?.joinToString(" · ") { line ->
             val sc = line.evaluation?.formatText() ?: ""
             "${line.rank}.${line.san}($sc)"
         }
         pvCompactText.text = if (!pvSummary.isNullOrBlank()) "PV: $pvSummary" else "Multi-PV: -"
 
-        val cfg = settingsStore.settings
         val eloVal = cfg.elo ?: 3200
         eloLabel.text = if (cfg.elo == null) "Tối đa" else "$eloVal"
         val targetProg = ((eloVal - 1320) / 50).coerceIn(0, eloSeek.max)
@@ -398,6 +489,7 @@ class FloatingHudView(
         if (arrowsCb.isChecked != cfg.showOverlayArrows) arrowsCb.isChecked = cfg.showOverlayArrows
         if (evalBarCb.isChecked != cfg.showOverlayEvalBar) evalBarCb.isChecked = cfg.showOverlayEvalBar
         if (replyArrowCb.isChecked != cfg.showReplyArrow) replyArrowCb.isChecked = cfg.showReplyArrow
+        if (wittyCb.isChecked != cfg.showWittyCommentary) wittyCb.isChecked = cfg.showWittyCommentary
         refreshOpeningSelectorLabels()
     }
 
@@ -406,7 +498,7 @@ class FloatingHudView(
         val boardTopPx = (boardNorm.top * screenH).toInt()
         val boardBotPx = (boardNorm.bottom * screenH).toInt()
         val hudY = getHudY()
-        val hudH = if (height > 0) height else dp(56)
+        val hudH = if (height > 0) height else dp(108)
         val overlaps = !(hudY + hudH <= boardTopPx || hudY >= boardBotPx)
         if (!overlaps) return
 
@@ -428,6 +520,7 @@ class FloatingHudView(
             quickPanel.visibility = View.GONE
             blackScreenBanner.visibility = View.GONE
             blunderAlertBanner.visibility = View.GONE
+            wittyCoachCard.visibility = View.GONE
             pillRoot.visibility = View.GONE
             bubbleRoot.visibility = View.VISIBLE
             background = null

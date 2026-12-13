@@ -135,6 +135,20 @@ data class NormalizedRect(
     fun height(): Float = (bottom - top).coerceAtLeast(0f)
 }
 
+enum class WittyMood(val tag: String, val accentHex: String, val bgHex: String) {
+    HYPE("👽 ALIEN HYPE", "#26C2A3", "#102822"),
+    WINNING("🛸 ÁP ĐẢO", "#D9FF61", "#1E2912"),
+    ROAST("💀 TOANG RỒI", "#FA412D", "#331515"),
+    WARNING("😬 CẨN THẬN", "#F7C631", "#2B2412"),
+    ANALYZE("🧠 NHẬN XÉT", "#9AB37E", "#182014");
+}
+
+data class WittyComment(
+    val mood: WittyMood,
+    val headline: String,
+    val message: String
+)
+
 data class LiveSettings(
     val elo: Int? = null, // null = Max strength, else 1320..3190
     val movetimeMs: Int = 400,
@@ -146,6 +160,7 @@ data class LiveSettings(
     val showOverlayEvalBar: Boolean = true,
     val showReplyArrow: Boolean = true,
     val showBlunderAlerts: Boolean = true,
+    val showWittyCommentary: Boolean = true,
     val inAppChessUrl: String = "https://www.chess.com/play/online"
 )
 
@@ -167,6 +182,11 @@ data class LiveStatusSnapshot(
     val checkSquare: String? = null,
     val statusMessage: String = "Mở Web Cờ trong app hoặc bật Khung nổi để phân tích trực tiếp",
     val alertMessage: String? = null,
+    val wittyComment: WittyComment? = WittyComment(
+        mood = WittyMood.ANALYZE,
+        headline = "👽 Witty_Alien sẵn sàng!",
+        message = "Mở bàn cờ hoặc dán FEN/PGN để tôi soi thế cờ & gợi ý thí quân chuẩn Alien Gambit!"
+    ),
     val analysis: AnalysisSnapshot? = null,
     val moveHistory: List<MoveRecord> = emptyList(),
     val whiteAccuracy: Int? = null,

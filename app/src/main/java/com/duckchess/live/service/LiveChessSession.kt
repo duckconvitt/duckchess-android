@@ -11,6 +11,7 @@ import com.duckchess.live.chess.PgnCodec
 import com.duckchess.live.config.SettingsStore
 import com.duckchess.live.engine.MoveQualityClassifier
 import com.duckchess.live.engine.StockfishUciEngine
+import com.duckchess.live.engine.WittyCommentator
 import com.duckchess.live.model.AnalysisSnapshot
 import com.duckchess.live.model.EvalScore
 import com.duckchess.live.model.LiveStateRepository
@@ -636,6 +637,12 @@ class LiveChessSession(
             val historySnap = gameTracker.getMoveHistory()
             val wAcc = MoveQualityClassifier.computeSideAccuracy(historySnap, true)
             val bAcc = MoveQualityClassifier.computeSideAccuracy(historySnap, false)
+            val wittyComment = WittyCommentator.comment(
+                pos = pos,
+                orientation = vision.orientation,
+                analysis = finalSnap,
+                lastMove = historySnap.lastOrNull()
+            )
 
             mainHandler.post {
                 if (gameTracker.position.toFen() != expectedFen) return@post
@@ -669,6 +676,7 @@ class LiveChessSession(
                         lastMoveQuality = gradedQuality ?: it.lastMoveQuality,
                         lastMoveCpLoss = if (gradedQuality != null) gradedCpLoss else it.lastMoveCpLoss,
                         alertMessage = lastAlertMessage,
+                        wittyComment = wittyComment,
                         statusMessage = baseStatus
                     )
                 }

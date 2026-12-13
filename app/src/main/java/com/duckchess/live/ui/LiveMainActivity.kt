@@ -48,6 +48,7 @@ import com.duckchess.live.config.SettingsListener
 import com.duckchess.live.config.SettingsStore
 import com.duckchess.live.engine.MoveQualityClassifier
 import com.duckchess.live.engine.StockfishUciEngine
+import com.duckchess.live.engine.WittyCommentator
 import com.duckchess.live.model.AnalysisSnapshot
 import com.duckchess.live.model.LiveSettings
 import com.duckchess.live.model.LiveStateListener
@@ -69,6 +70,11 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener, SettingsListene
     private lateinit var syncBtn: Button
     private lateinit var statusLabel: TextView
     private lateinit var alertBanner: TextView
+    private lateinit var wittyCard: LinearLayout
+    private lateinit var wittyAvatar: ImageView
+    private lateinit var wittyMoodTag: TextView
+    private lateinit var wittyHeadline: TextView
+    private lateinit var wittyMessage: TextView
     private lateinit var turnLabel: TextView
     private lateinit var accuracyLabel: TextView
     private lateinit var previewBoard: ChessPreviewView
@@ -181,7 +187,7 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener, SettingsListene
             setTypeface(null, Typeface.BOLD)
         })
         titleCol.addView(TextView(this).apply {
-            text = "ANDROID LIVE ANALYZER · v3.0"
+            text = "ANDROID LIVE ANALYZER · v3.1"
             setTextColor(Color.parseColor("#8FA17D"))
             textSize = 10.5f
             letterSpacing = 0.08f
@@ -269,6 +275,72 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener, SettingsListene
             }
         )
         root.addView(actionCard)
+
+        // Witty_Alien Live Commentary & Board Review Card
+        wittyCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardBg("#182014", "#475736", 14)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        wittyAvatar = ImageView(this).apply {
+            setImageResource(R.drawable.duckchess_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#0F120D"))
+                setStroke(dp(2), Color.parseColor("#9AB37E"))
+            }
+        }
+        wittyCard.addView(wittyAvatar, LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+            marginEnd = dp(10)
+        })
+        val wittyTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val wittyTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        wittyMoodTag = TextView(this).apply {
+            text = "🧠 NHẬN XÉT"
+            textSize = 9.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0F120D"))
+            background = solidBg("#9AB37E", 5)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }
+        wittyTopRow.addView(wittyMoodTag, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginEnd = dp(6) })
+        wittyTopRow.addView(TextView(this).apply {
+            text = "Witty_Alien"
+            setTextColor(Color.parseColor("#8FA17D"))
+            textSize = 10.5f
+            setTypeface(null, Typeface.BOLD)
+        })
+        wittyTextCol.addView(wittyTopRow)
+
+        wittyHeadline = TextView(this).apply {
+            text = "👽 Witty_Alien sẵn sàng!"
+            setTextColor(Color.parseColor("#D9FF61"))
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(3), 0, dp(2))
+        }
+        wittyMessage = TextView(this).apply {
+            text = "Mở bàn cờ hoặc dán FEN/PGN để tôi soi thế cờ & gợi ý thí quân chuẩn Alien Gambit!"
+            setTextColor(Color.parseColor("#E8EBE2"))
+            textSize = 11.5f
+        }
+        wittyTextCol.addView(wittyHeadline)
+        wittyTextCol.addView(wittyMessage)
+        wittyCard.addView(wittyTextCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(wittyCard)
 
         // Preview + Move History + FEN/PGN Card
         val boardCard = makeCard()
@@ -489,7 +561,13 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener, SettingsListene
                     inspectedAnalysis = adjusted
                     onStateChanged(latest)
                 } else if (!latest.serviceRunning && !latest.inAppModeActive) {
-                    LiveStateRepository.update { it.copy(analysis = adjusted) }
+                    val wc = WittyCommentator.comment(
+                        pos = pos,
+                        orientation = latest.orientation,
+                        analysis = adjusted,
+                        lastMove = latest.moveHistory.lastOrNull()
+                    )
+                    LiveStateRepository.update { it.copy(analysis = adjusted, wittyComment = wc) }
                 }
             }
         }
@@ -717,10 +795,16 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener, SettingsListene
             isChecked = cfg.showBlunderAlerts
             setTextColor(Color.parseColor("#E8EBE2"))
         }
+        val wittyCb = CheckBox(this).apply {
+            text = "Hiện Witty_Alien bình luận & nhận xét bàn cờ"
+            isChecked = cfg.showWittyCommentary
+            setTextColor(Color.parseColor("#D9FF61"))
+        }
         box.addView(arrowsCb)
         box.addView(evalCb)
         box.addView(replyCb)
         box.addView(blunderCb)
+        box.addView(wittyCb)
 
         box.addView(makeLabel("ĐỘ ĐẬM MŨI TÊN (${cfg.arrowOpacityPercent}%)"))
         val alphaSeek = SeekBar(this).apply {
@@ -757,6 +841,7 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener, SettingsListene
                         showOverlayEvalBar = evalCb.isChecked,
                         showReplyArrow = replyCb.isChecked,
                         showBlunderAlerts = blunderCb.isChecked,
+                        showWittyCommentary = wittyCb.isChecked,
                         arrowOpacityPercent = 20 + alphaSeek.progress
                     )
                 }
@@ -844,6 +929,37 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener, SettingsListene
 
             renderMoveHistoryChips(snapshot.moveHistory, activePly ?: snapshot.moveHistory.size)
             renderMultiPvLines(displayAnalysis)
+
+            val showWitty = settingsStore.settings.showWittyCommentary
+            wittyCard.visibility = if (showWitty) View.VISIBLE else View.GONE
+            if (showWitty) {
+                val activeComment = if (activePly != null) {
+                    WittyCommentator.comment(
+                        pos = displayPos,
+                        orientation = effectiveOri,
+                        analysis = displayAnalysis,
+                        lastMove = if (activePly == 0) null else displayRecord
+                    )
+                } else {
+                    snapshot.wittyComment ?: WittyCommentator.comment(
+                        pos = displayPos,
+                        orientation = effectiveOri,
+                        analysis = displayAnalysis,
+                        lastMove = displayRecord
+                    )
+                }
+                wittyCard.background = cardBg(activeComment.mood.bgHex, activeComment.mood.accentHex, 14)
+                wittyAvatar.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#0F120D"))
+                    setStroke(dp(2), Color.parseColor(activeComment.mood.accentHex))
+                }
+                wittyMoodTag.text = activeComment.mood.tag
+                wittyMoodTag.background = solidBg(activeComment.mood.accentHex, 5)
+                wittyHeadline.text = activeComment.headline
+                wittyHeadline.setTextColor(Color.parseColor(activeComment.mood.accentHex))
+                wittyMessage.text = activeComment.message
+            }
         }
     }
 
