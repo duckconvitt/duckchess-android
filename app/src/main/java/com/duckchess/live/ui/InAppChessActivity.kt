@@ -36,28 +36,27 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.duckchess.live.R
-import com.duckchess.live.chess.ChessPosition
 import com.duckchess.live.chess.GameStateTracker
-import com.duckchess.live.chess.OpeningBook
 import com.duckchess.live.config.SettingsListener
 import com.duckchess.live.config.SettingsStore
-import com.duckchess.live.engine.MoveQualityClassifier
 import com.duckchess.live.engine.StockfishUciEngine
-import com.duckchess.live.model.AnalysisSnapshot
+import com.duckchess.live.model.EvalScore
 import com.duckchess.live.model.LiveSettings
 import com.duckchess.live.model.LiveStateRepository
-import com.duckchess.live.model.MoveCategory
+import com.duckchess.live.model.LiveStatusSnapshot
 import com.duckchess.live.model.MoveSuggestion
 import com.duckchess.live.model.NormalizedRect
 import com.duckchess.live.overlay.BoardOverlayView
 import com.duckchess.live.overlay.FloatingHudView
 import com.duckchess.live.service.LiveAnalyzerService
+import com.duckchess.live.service.LiveChessSession
 import com.duckchess.live.vision.BoardDetector
 import com.duckchess.live.vision.DuckVisionEngine
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -66,8 +65,7 @@ import kotlin.math.roundToInt
  * In-App Live Chess Workspace (Chess.com / Lichess / Custom URL):
  * - Captures chessWebView directly in-process with ZERO MediaProjection permission
  *   and ZERO FLAG_SECURE black-out on Android 7.0 – 15+.
- * - Renders BoardOverlayView (click-through arrows + Adaptive Eval Bar) & draggable
- *   FloatingHudView directly over the live web board without polluting vision frames.
+ * - Uses shared LiveChessSession for Multi-PV, Blunder Alerts, Move History & Opening Book.
  */
 class InAppChessActivity : AppCompatActivity(), SettingsListener {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -75,6 +73,7 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
     private lateinit var stockfish: StockfishUciEngine
     private lateinit var vision: DuckVisionEngine
     private val gameTracker = GameStateTracker()
+    private lateinit var session: LiveChessSession
 
     private lateinit var workspaceContainer: FrameLayout
     private lateinit var chessWebView: WebView
@@ -109,34 +108,16 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
     @Volatile
     private var pendingScrollRelocate = false
 
-    @Volatile
-    private var hasValidBoardSync = false
-
-    @Volatile
-    private var detectedNormRect: NormalizedRect? = null
-
-    @Volatile
-    private var currentSuggestions: List<MoveSuggestion> = emptyList()
-
-    private var prevFrameThumb: IntArray? = null
-    private var lastEvaluatedThumb: IntArray? = null
-    private var pendingConfirmFen: String? = null
-    private var needsFollowUpCheck = false
-    private var consecutiveRejectedFrames = 0
-    private var staticSinceMs = 0L
-    private var lastAutoProbeMs = 0L
-    private var lastHeartbeatMs = 0L
-
     private val captureTickRunnable = object : Runnable {
         override fun run() {
             if (!activityResumed) return
             var nextDelay = 90L
             try {
-                val idle = hasValidBoardSync &&
+                val idle = session.hasValidBoardSync &&
                     !pendingSync &&
                     !pendingScrollRelocate &&
-                    !needsFollowUpCheck &&
-                    (System.currentTimeMillis() - staticSinceMs) > 2000L
+                    !session.needsFollowUpCheck &&
+                    (System.currentTimeMillis() - session.staticSinceMs) > 2000L
                 if (idle) nextDelay = 165L
                 captureAndDispatchFrame()
             } catch (_: Throwable) {
@@ -156,7 +137,6 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore.get(this)
 
-        // Stop external overlay service if active so two HUDs/engines never overlap
         if (LiveAnalyzerService.isRunning()) {
             startService(Intent(this, LiveAnalyzerService::class.java).apply {
                 action = LiveAnalyzerService.ACTION_STOP
@@ -165,12 +145,61 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
 
         stockfish = StockfishUciEngine(this)
         vision = DuckVisionEngine(File(filesDir, "theme_bank_v1.json"))
+        session = LiveChessSession(
+            settingsStore = settingsStore,
+            stockfish = stockfish,
+            vision = vision,
+            gameTracker = gameTracker,
+            callbacks = object : LiveChessSession.HostCallbacks {
+                override fun onBoardRectChanged(norm: NormalizedRect?) {
+                    boardOverlayView.setBoardNormRect(norm)
+                    if (norm != null) {
+                        boardOverlayView.setArrowsSuppressed(false)
+                    }
+                }
+
+                override fun onDisplayUpdated(
+                    suggestions: List<MoveSuggestion>,
+                    evaluation: EvalScore?,
+                    orientation: String
+                ) {
+                    val cfg = settingsStore.settings
+                    boardOverlayView.updateDisplay(
+                        suggestions = suggestions,
+                        evaluation = evaluation,
+                        orientation = orientation,
+                        showArrows = cfg.showOverlayArrows,
+                        showEvalBar = cfg.showOverlayEvalBar,
+                        arrowOpacityPercent = cfg.arrowOpacityPercent,
+                        showReplyArrow = cfg.showReplyArrow
+                    )
+                }
+
+                override fun onRenderHud(snapshot: LiveStatusSnapshot) {
+                    floatingHudView.render(snapshot)
+                }
+
+                override fun onAvoidBoardOverlap(norm: NormalizedRect) {
+                    floatingHudView.avoidBoardOverlap(norm, workspaceContainer.height)
+                }
+
+                override fun onTriggerDelayedSync(delayMs: Long) {
+                    pendingSync = true
+                }
+            }
+        )
 
         val thread = HandlerThread("duckchess-inapp-vision").apply { start() }
         visionThread = thread
         visionHandler = Handler(thread.looper)
 
-        setContentView(buildRootLayout())
+        val rootView = buildRootLayout()
+        ViewCompat.setOnApplyWindowInsetsListener(rootView) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        setContentView(rootView)
         settingsStore.addListener(this)
 
         val initialUrl = intent?.getStringExtra(EXTRA_INITIAL_URL)
@@ -197,7 +226,7 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
                 inAppModeActive = true,
                 isProtectedBlackFrame = false,
                 learnedThemeCount = vision.learnedThemeCount,
-                statusMessage = if (hasValidBoardSync) it.statusMessage else "Đang tự tìm bàn cờ trên trang web…"
+                statusMessage = if (session.hasValidBoardSync) it.statusMessage else "Đang tự tìm bàn cờ trên trang web…"
             )
         }
         floatingHudView.render(LiveStateRepository.current)
@@ -256,18 +285,19 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
         mainHandler.post {
             val snap = LiveStateRepository.current
             boardOverlayView.updateDisplay(
-                suggestions = currentSuggestions,
+                suggestions = session.currentSuggestions,
                 evaluation = snap.analysis?.evaluation,
                 orientation = snap.orientation,
                 showArrows = settings.showOverlayArrows,
                 showEvalBar = settings.showOverlayEvalBar,
-                arrowOpacityPercent = settings.arrowOpacityPercent
+                arrowOpacityPercent = settings.arrowOpacityPercent,
+                showReplyArrow = settings.showReplyArrow
             )
             floatingHudView.render(snap)
             refreshTopSitePills(settings.inAppChessUrl)
         }
-        if (hasValidBoardSync && gameTracker.position.toFen() == LiveStateRepository.current.fen) {
-            runEngineForCurrentPosition()
+        if (session.hasValidBoardSync && gameTracker.position.toFen() == LiveStateRepository.current.fen) {
+            session.runEngineForCurrentPosition()
         }
     }
 
@@ -277,7 +307,6 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
             setBackgroundColor(Color.parseColor("#0F120D"))
         }
 
-        // 1. Compact Top Navigation Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -314,15 +343,9 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
         }
         topBar.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-        chessComPill = makeSitePill("Chess.com") {
-            loadChessUrl(URL_CHESS_COM)
-        }
-        lichessPill = makeSitePill("Lichess") {
-            loadChessUrl(URL_LICHESS)
-        }
-        customUrlPill = makeSitePill("🔗 URL") {
-            openCustomUrlDialog()
-        }
+        chessComPill = makeSitePill("Chess.com") { loadChessUrl(URL_CHESS_COM) }
+        lichessPill = makeSitePill("Lichess") { loadChessUrl(URL_LICHESS) }
+        customUrlPill = makeSitePill("🔗 URL") { openCustomUrlDialog() }
 
         topBar.addView(chessComPill, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)
@@ -338,7 +361,6 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
             dp(42)
         ))
 
-        // 2. Thin Loading Progress Bar (Loading State)
         loadProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
@@ -349,7 +371,6 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
             dp(3)
         ))
 
-        // 3. Workspace Container: WebView + Click-Through BoardOverlayView + Draggable FloatingHudView
         workspaceContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0F120D"))
         }
@@ -378,7 +399,6 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
             )
         )
 
-        // Error State Banner (Recoverable Network Error UX)
         errorBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -477,7 +497,6 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
             useWideViewPort = true
             loadWithOverviewMode = true
             setSupportMultipleWindows(false)
-            // Strip "; wv" token so Chess.com / Lichess / OAuth serve standard mobile Chrome UX
             val rawUa = userAgentString ?: ""
             if (rawUa.contains("; wv")) {
                 userAgentString = rawUa.replace("; wv", "")
@@ -485,7 +504,7 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
         }
 
         wv.setOnScrollChangeListener { _, _, _, _, _ ->
-            if (hasValidBoardSync && currentSuggestions.isNotEmpty()) {
+            if (session.hasValidBoardSync && session.currentSuggestions.isNotEmpty()) {
                 boardOverlayView.setArrowsSuppressed(true)
             }
             mainHandler.removeCallbacks(scrollSettledRunnable)
@@ -503,11 +522,7 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase() ?: return false
-                if (scheme == "http" || scheme == "https") {
-                    return false
-                }
-                // Ignore market:// or chesscom:// app-redirect deep links so user stays inside Web Cờ!
-                return true
+                return scheme != "http" && scheme != "https"
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -532,7 +547,6 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    // Prevent app crash on low-memory renderer eviction; reload cleanly
                     if (!isFinishing && !isDestroyed) {
                         recreate()
                     }
@@ -562,9 +576,9 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
         settingsStore.update { it.copy(inAppChessUrl = normalized) }
         refreshTopSitePills(normalized)
 
-        hasValidBoardSync = false
-        detectedNormRect = null
-        currentSuggestions = emptyList()
+        session.hasValidBoardSync = false
+        session.detectedNormRect = null
+        session.currentSuggestions = emptyList()
         resetLiveTrackingCache()
         pendingSync = true
         boardOverlayView.setBoardNormRect(null)
@@ -616,11 +630,7 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
     }
 
     private fun resetLiveTrackingCache() {
-        prevFrameThumb = null
-        lastEvaluatedThumb = null
-        pendingConfirmFen = null
-        needsFollowUpCheck = false
-        consecutiveRejectedFrames = 0
+        session.resetTrackingCache()
         mainHandler.post {
             if (this::boardOverlayView.isInitialized) {
                 boardOverlayView.setArrowsSuppressed(false)
@@ -679,7 +689,7 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
     private fun processCapturedPixels(pixels: IntArray, w: Int, h: Int) {
         val now = System.currentTimeMillis()
 
-        if (pendingScrollRelocate && hasValidBoardSync && !pendingSync) {
+        if (pendingScrollRelocate && session.hasValidBoardSync && !pendingSync) {
             pendingScrollRelocate = false
             val relocated = BoardDetector.locateBoard(pixels, w, h)
             if (relocated != null && relocated.size >= 80) {
@@ -689,8 +699,8 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
                     (relocated.left + relocated.size).toFloat() / w,
                     (relocated.top + relocated.size).toFloat() / h
                 )
-                detectedNormRect = norm
-                lastEvaluatedThumb = extractBoardThumb48(pixels, w, h, norm)
+                session.detectedNormRect = norm
+                session.lastEvaluatedThumb = session.extractBoardThumb48(pixels, w, h, norm)
                 mainHandler.post {
                     boardOverlayView.setBoardNormRect(norm)
                     boardOverlayView.setArrowsSuppressed(false)
@@ -706,546 +716,41 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
             val isManual = pendingManualSync
             pendingSync = false
             pendingManualSync = false
-            handleSyncPixels(pixels, w, h, isManualUserSync = isManual)
-            staticSinceMs = now
+            session.handleSyncPixels(pixels, w, h, isManualUserSync = isManual, isOverlayMode = false)
+            session.staticSinceMs = now
             return
         }
 
-        if (!hasValidBoardSync || detectedNormRect == null) {
-            if (now - lastAutoProbeMs >= 650L) {
-                lastAutoProbeMs = now
+        if (!session.hasValidBoardSync || session.detectedNormRect == null) {
+            if (now - session.lastAutoProbeMs >= 650L) {
+                session.lastAutoProbeMs = now
                 val probe = BoardDetector.locateBoard(pixels, w, h)
                 if (probe != null && probe.size >= 80) {
-                    handleSyncPixels(pixels, w, h, isManualUserSync = false)
-                    staticSinceMs = now
+                    session.handleSyncPixels(pixels, w, h, isManualUserSync = false, isOverlayMode = false)
+                    session.staticSinceMs = now
                 }
             }
             return
         }
 
-        val norm = detectedNormRect ?: return
-        val curThumb = extractBoardThumb48(pixels, w, h, norm) ?: return
-        val prevFrame = prevFrameThumb
-        val frameMotion = if (prevFrame != null) maxSquareDiff48(prevFrame, curThumb) else 0f
-        prevFrameThumb = curThumb
+        val norm = session.detectedNormRect ?: return
+        val curThumb = session.extractBoardThumb48(pixels, w, h, norm) ?: return
+        val prevFrame = session.prevFrameThumb
+        val frameMotion = if (prevFrame != null) session.maxSquareDiff48(prevFrame, curThumb) else 0f
+        session.prevFrameThumb = curThumb
 
         if (frameMotion > 4.0f) {
-            staticSinceMs = now
+            session.staticSinceMs = now
             return
         }
 
-        val prevEval = lastEvaluatedThumb
-        val deltaFromEvaluated = if (prevEval != null) maxSquareDiff48(prevEval, curThumb) else 999f
-        val heartbeatDue = currentSuggestions.isEmpty() && (now - lastHeartbeatMs) >= 650L
+        val prevEval = session.lastEvaluatedThumb
+        val deltaFromEvaluated = if (prevEval != null) session.maxSquareDiff48(prevEval, curThumb) else 999f
+        val heartbeatDue = session.currentSuggestions.isEmpty() && (now - session.lastHeartbeatMs) >= 650L
 
-        if (deltaFromEvaluated > 2.2f || needsFollowUpCheck || heartbeatDue) {
-            handleLivePixels(pixels, w, h, norm, curThumb, now)
+        if (deltaFromEvaluated > 2.2f || session.needsFollowUpCheck || heartbeatDue) {
+            session.handleLivePixels(pixels, w, h, norm, curThumb, now, isOverlayMode = false)
         }
-    }
-
-    private fun handleSyncPixels(pixels: IntArray, w: Int, h: Int, isManualUserSync: Boolean) {
-        val prevBoardFen = gameTracker.position.boardFen()
-        val prevWhiteToMove = gameTracker.position.whiteToMove
-        val wasSynced = hasValidBoardSync
-
-        resetLiveTrackingCache()
-        val detected = BoardDetector.locateBoard(pixels, w, h)
-        if (detected == null || detected.size < 80) {
-            hasValidBoardSync = false
-            detectedNormRect = null
-            mainHandler.post {
-                boardOverlayView.setBoardNormRect(null)
-                LiveStateRepository.update {
-                    it.copy(
-                        boardNormRect = null,
-                        statusMessage = "Đang tự tìm bàn cờ — hãy mở ván cờ trên trang web…"
-                    )
-                }
-                floatingHudView.render(LiveStateRepository.current)
-            }
-            return
-        }
-
-        val norm = NormalizedRect(
-            detected.left.toFloat() / w,
-            detected.top.toFloat() / h,
-            (detected.left + detected.size).toFloat() / w,
-            (detected.top + detected.size).toFloat() / h
-        )
-        detectedNormRect = norm
-
-        val canonical = vision.cropAndCanonicalize(pixels, w, h, detected.left, detected.top, detected.size)
-        val opening = vision.inferOpeningPosition(canonical, maxPlies = 5, arrowMask = null)
-
-        if (opening != null) {
-            val pos = ChessPosition.fromFen(opening.fen) ?: ChessPosition.start()
-            vision.calibrate(canonical, pos.boardFen(), opening.orientation, arrowMask = null)
-            gameTracker.reset(pos, opening.movesUci.lastOrNull())
-            hasValidBoardSync = true
-            lastEvaluatedThumb = extractBoardThumb48(pixels, w, h, norm)
-            val statusMsg = if (opening.movesUci.isEmpty()) {
-                "Đã đồng bộ bàn đầu · Tự học bộ cờ"
-            } else {
-                "Đã đồng bộ (${opening.movesUci.size} nước đầu) · Tự học bộ cờ"
-            }
-            publishPositionUpdate(norm, statusMsg)
-            runEngineForCurrentPosition()
-            return
-        }
-
-        vision.selectBestTheme(canonical, arrowMask = null, keepOrientation = false)
-        var rec = vision.recognize(canonical, arrowMask = null)
-        val reconciled = gameTracker.reconcilePiecePlacement(
-            observedBoardFen = rec.boardFen,
-            highlightedSquares = rec.highlightedPair,
-            singleHighlightSquare = rec.singleHighlightSquare,
-            observedWhiteMask = rec.whiteBitboard,
-            observedBlackMask = rec.blackBitboard,
-            maxSquareMismatches = 1,
-            maxPlies = 4,
-            allowFuzzyOrMultiPlyCommit = true
-        )
-
-        val needFullResync = if (isManualUserSync) {
-            reconciled.outcome != GameStateTracker.Outcome.ADVANCED
-        } else {
-            if (reconciled.outcome == GameStateTracker.Outcome.UNCHANGED) {
-                gameTracker.correctTurnFromHighlight(rec.highlightedPair)
-                false
-            } else {
-                reconciled.outcome != GameStateTracker.Outcome.ADVANCED
-            }
-        }
-
-        if (!needFullResync) {
-            gameTracker.correctTurnFromHighlight(rec.highlightedPair)
-        } else {
-            var inferredTurn = resolveSyncTurn(
-                boardFen = rec.boardFen,
-                hl = rec.highlightedPair,
-                isManualUserSync = isManualUserSync,
-                prevBoardFen = prevBoardFen,
-                prevWhiteToMove = prevWhiteToMove,
-                wasSynced = wasSynced
-            )
-            var lm = inferGeometricHighlightMoveUci(rec.boardFen, rec.highlightedPair)
-            var synced = gameTracker.resyncPiecePlacement(rec.boardFen, inferredTurn, lm)
-
-            if (!synced) {
-                val altOri = if (vision.orientation == "white") "black" else "white"
-                vision.orientation = altOri
-                rec = vision.recognize(canonical, arrowMask = null)
-                inferredTurn = resolveSyncTurn(
-                    boardFen = rec.boardFen,
-                    hl = rec.highlightedPair,
-                    isManualUserSync = isManualUserSync,
-                    prevBoardFen = prevBoardFen,
-                    prevWhiteToMove = prevWhiteToMove,
-                    wasSynced = wasSynced
-                )
-                lm = inferGeometricHighlightMoveUci(rec.boardFen, rec.highlightedPair)
-                synced = gameTracker.resyncPiecePlacement(rec.boardFen, inferredTurn, lm)
-            }
-
-            if (!synced) {
-                hasValidBoardSync = false
-                mainHandler.post {
-                    LiveStateRepository.update {
-                        it.copy(
-                            boardNormRect = norm,
-                            learnedThemeCount = vision.learnedThemeCount,
-                            statusMessage = "Chưa rõ thế cờ — hãy mở bàn cờ rõ nét và bấm ↻"
-                        )
-                    }
-                    boardOverlayView.setBoardNormRect(norm)
-                    floatingHudView.render(LiveStateRepository.current)
-                }
-                return
-            }
-        }
-
-        hasValidBoardSync = true
-        lastEvaluatedThumb = extractBoardThumb48(pixels, w, h, norm)
-        val syncLabel = if (isManualUserSync) {
-            "Đã đồng bộ lại (${if (gameTracker.position.whiteToMove) "Lượt Trắng" else "Lượt Đen"})"
-        } else {
-            "Đã tự đồng bộ giữa ván"
-        }
-        publishPositionUpdate(norm, syncLabel)
-        runEngineForCurrentPosition()
-    }
-
-    private fun handleLivePixels(
-        pixels: IntArray,
-        w: Int,
-        h: Int,
-        norm: NormalizedRect,
-        curThumb: IntArray,
-        nowMs: Long
-    ) {
-        lastHeartbeatMs = nowMs
-        val left = (norm.left * w).roundToInt().coerceIn(0, w - 1)
-        val top = (norm.top * h).roundToInt().coerceIn(0, h - 1)
-        val size = min(
-            (norm.width() * w).roundToInt(),
-            (norm.height() * h).roundToInt()
-        ).coerceAtLeast(1)
-        if (size < 64) return
-
-        val canonical = vision.cropAndCanonicalize(pixels, w, h, left, top, size)
-        // Overlays are never drawn into chessWebView's Canvas, so arrowMask is always null!
-        val rec = vision.recognize(canonical, arrowMask = null)
-
-        val obsCount = java.lang.Long.bitCount(rec.occupiedBitboard)
-        val curCount = java.lang.Long.bitCount(gameTracker.position.occupiedBitboard)
-        if (obsCount == 32 && curCount <= 29) {
-            pendingSync = true
-            return
-        }
-
-        val secondConfirmReady = (pendingConfirmFen != null && pendingConfirmFen == rec.boardFen)
-        var res = gameTracker.reconcilePiecePlacement(
-            observedBoardFen = rec.boardFen,
-            highlightedSquares = rec.highlightedPair,
-            singleHighlightSquare = rec.singleHighlightSquare,
-            observedWhiteMask = rec.whiteBitboard,
-            observedBlackMask = rec.blackBitboard,
-            maxSquareMismatches = 1,
-            maxPlies = 4,
-            allowFuzzyOrMultiPlyCommit = secondConfirmReady
-        )
-
-        if (res.outcome == GameStateTracker.Outcome.HOLDING_PIECE ||
-            res.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED
-        ) {
-            pendingConfirmFen = null
-            needsFollowUpCheck = false
-            consecutiveRejectedFrames = 0
-            lastEvaluatedThumb = curThumb
-            if (res.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED) {
-                mainHandler.post {
-                    LiveStateRepository.update {
-                        it.copy(statusMessage = "Đã đặt Premove · Chờ đối thủ đi")
-                    }
-                    floatingHudView.render(LiveStateRepository.current)
-                }
-            }
-            return
-        }
-
-        if (res.outcome == GameStateTracker.Outcome.REJECTED && rec.occupiedBitboard != 0L) {
-            res = gameTracker.reconcileOccupancyAndColors(
-                whiteMask = rec.whiteBitboard,
-                blackMask = rec.blackBitboard,
-                highlightedSquares = rec.highlightedPair,
-                singleHighlightSquare = rec.singleHighlightSquare,
-                maxPlies = 4,
-                maxMismatches = 1,
-                allowFuzzyOrMultiPlyCommit = secondConfirmReady
-            )
-            if (res.outcome == GameStateTracker.Outcome.HOLDING_PIECE ||
-                res.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED
-            ) {
-                pendingConfirmFen = null
-                needsFollowUpCheck = false
-                consecutiveRejectedFrames = 0
-                lastEvaluatedThumb = curThumb
-                return
-            }
-        }
-
-        if (res.outcome == GameStateTracker.Outcome.REJECTED && obsCount >= 28) {
-            val possibleNewGame = vision.inferOpeningPosition(canonical, maxPlies = 5, arrowMask = null)
-            if (possibleNewGame != null &&
-                (possibleNewGame.orientation != vision.orientation || possibleNewGame.boardFen != gameTracker.position.boardFen())
-            ) {
-                val newPos = ChessPosition.fromFen(possibleNewGame.fen)
-                if (newPos != null) {
-                    vision.calibrate(canonical, newPos.boardFen(), possibleNewGame.orientation, arrowMask = null)
-                    gameTracker.reset(newPos, possibleNewGame.movesUci.lastOrNull())
-                    pendingConfirmFen = null
-                    needsFollowUpCheck = false
-                    consecutiveRejectedFrames = 0
-                    lastEvaluatedThumb = curThumb
-                    staticSinceMs = nowMs
-                    publishPositionUpdate(
-                        norm,
-                        "Tự nhận ván mới (${if (possibleNewGame.orientation == "white") "Quân Trắng" else "Quân Đen"})"
-                    )
-                    runEngineForCurrentPosition()
-                    return
-                }
-            }
-        }
-
-        when {
-            res.needsSecondConfirmation -> {
-                pendingConfirmFen = rec.boardFen
-                needsFollowUpCheck = true
-            }
-            res.outcome == GameStateTracker.Outcome.UNCHANGED -> {
-                pendingConfirmFen = null
-                needsFollowUpCheck = false
-                consecutiveRejectedFrames = 0
-                lastEvaluatedThumb = curThumb
-                if (gameTracker.correctTurnFromHighlight(rec.highlightedPair)) {
-                    publishPositionUpdate(norm, "Đã tự chuẩn hoá lượt đi")
-                    runEngineForCurrentPosition()
-                }
-            }
-            res.outcome == GameStateTracker.Outcome.ADVANCED -> {
-                pendingConfirmFen = null
-                needsFollowUpCheck = false
-                consecutiveRejectedFrames = 0
-                lastEvaluatedThumb = curThumb
-                staticSinceMs = nowMs
-                publishPositionUpdate(norm, "Đã nhận ${res.lastMoveSan ?: res.lastMoveUci ?: ""}")
-                runEngineForCurrentPosition()
-            }
-            else -> {
-                pendingConfirmFen = null
-                needsFollowUpCheck = true
-                consecutiveRejectedFrames++
-                val obsPos = ChessPosition.fromFen("${rec.boardFen} w - - 0 1")
-                val isPlausible = obsPos != null &&
-                    obsPos.isPlausiblePieceCounts() &&
-                    (rec.occupiedBitboard == 0L || rec.occupiedBitboard == obsPos.occupiedBitboard)
-
-                if (gameTracker.shouldAutoResync(rec.boardFen, isPlausible, nowMs) || consecutiveRejectedFrames >= 6) {
-                    consecutiveRejectedFrames = 0
-                    pendingSync = true
-                }
-            }
-        }
-    }
-
-    private fun publishPositionUpdate(norm: NormalizedRect, statusMsg: String) {
-        val pos = gameTracker.position
-        val checkSq = if (pos.isInCheck(pos.whiteToMove)) {
-            val k = pos.kingSquare(pos.whiteToMove)
-            if (k >= 0) ChessPosition.squareName(k) else null
-        } else null
-
-        currentSuggestions = emptyList()
-
-        mainHandler.post {
-            boardOverlayView.setBoardNormRect(norm)
-            boardOverlayView.setArrowsSuppressed(false)
-            boardOverlayView.updateDisplay(
-                suggestions = emptyList(),
-                evaluation = LiveStateRepository.current.analysis?.evaluation,
-                orientation = vision.orientation,
-                showArrows = settingsStore.settings.showOverlayArrows,
-                showEvalBar = settingsStore.settings.showOverlayEvalBar,
-                arrowOpacityPercent = settingsStore.settings.arrowOpacityPercent
-            )
-            floatingHudView.avoidBoardOverlap(norm, workspaceContainer.height)
-            LiveStateRepository.update {
-                it.copy(
-                    inAppModeActive = true,
-                    isProtectedBlackFrame = false,
-                    fen = pos.toFen(),
-                    boardFen = pos.boardFen(),
-                    orientation = vision.orientation,
-                    whiteToMove = pos.whiteToMove,
-                    fullmoveNumber = pos.fullmoveNumber,
-                    lastMoveUci = gameTracker.lastMoveUci,
-                    checkSquare = checkSq,
-                    statusMessage = statusMsg,
-                    learnedThemeCount = vision.learnedThemeCount,
-                    boardNormRect = norm
-                )
-            }
-            floatingHudView.render(LiveStateRepository.current)
-        }
-    }
-
-    private fun runEngineForCurrentPosition() {
-        val pos = gameTracker.position
-        val expectedFen = pos.toFen()
-        val cfg = settingsStore.settings
-        val playerIsWhite = vision.orientation == "white"
-        val isPlayerTurn = pos.whiteToMove == playerIsWhite
-
-        val openingKey = if (pos.whiteToMove) cfg.whiteOpeningKey else cfg.blackOpeningKey
-        val movetime = if (isPlayerTurn) cfg.movetimeMs else min(cfg.movetimeMs, 140)
-        val multipv = if (isPlayerTurn) cfg.moveCount else 1
-
-        stockfish.analyzeAsync(pos, movetime, multipv, cfg.elo) { rawSnap ->
-            if (gameTracker.position.toFen() != expectedFen) return@analyzeAsync
-
-            val finalSnap: AnalysisSnapshot = if (isPlayerTurn) {
-                val withOpening = if (openingKey.isNotEmpty()) {
-                    OpeningBook.applyOpeningPreference(pos, rawSnap.suggestions, openingKey)
-                } else {
-                    rawSnap.suggestions
-                }
-                val clipped = withOpening.take(cfg.moveCount)
-                rawSnap.copy(
-                    bestMove = clipped.firstOrNull()?.move ?: rawSnap.bestMove,
-                    bestSan = clipped.firstOrNull()?.san ?: rawSnap.bestSan,
-                    suggestions = clipped
-                )
-            } else {
-                val premove = computeSmartPremove(pos, cfg.elo)
-                val premoveList = if (premove != null) {
-                    listOf(
-                        MoveSuggestion(
-                            move = premove.first,
-                            san = premove.first,
-                            category = MoveCategory.PREMOVE,
-                            reason = premove.second
-                        )
-                    )
-                } else emptyList()
-                rawSnap.copy(
-                    bestMove = premove?.first ?: "Chờ đối thủ",
-                    bestSan = premove?.first ?: "Chờ đối thủ",
-                    suggestions = premoveList,
-                    isPremove = premove != null
-                )
-            }
-
-            currentSuggestions = finalSnap.suggestions
-
-            mainHandler.post {
-                if (gameTracker.position.toFen() != expectedFen) return@post
-                boardOverlayView.updateDisplay(
-                    suggestions = finalSnap.suggestions,
-                    evaluation = finalSnap.evaluation,
-                    orientation = vision.orientation,
-                    showArrows = cfg.showOverlayArrows,
-                    showEvalBar = cfg.showOverlayEvalBar,
-                    arrowOpacityPercent = cfg.arrowOpacityPercent
-                )
-                LiveStateRepository.update {
-                    val topReason = finalSnap.suggestions.firstOrNull()?.reason.orEmpty()
-                    val moveTxt = finalSnap.bestSan ?: finalSnap.bestMove ?: "-"
-                    it.copy(
-                        analysis = finalSnap,
-                        statusMessage = if (isPlayerTurn) {
-                            when {
-                                topReason.contains("Alien Gambit") -> "$topReason: $moveTxt"
-                                topReason == "Trong sách khai cuộc" -> "Sách khai cuộc: $moveTxt"
-                                else -> "Gợi ý: $moveTxt"
-                            }
-                        } else if (finalSnap.isPremove) {
-                            finalSnap.suggestions.firstOrNull()?.reason ?: "Premove sẵn sàng"
-                        } else {
-                            "Lượt đối thủ · Đang theo dõi"
-                        }
-                    )
-                }
-                floatingHudView.render(LiveStateRepository.current)
-            }
-        }
-    }
-
-    private fun computeSmartPremove(pos: ChessPosition, elo: Int?): Pair<String, String>? {
-        val replies = pos.legalMoves()
-        if (replies.size == 1) {
-            val only = replies[0]
-            val after = pos.applyMove(only)
-            if (after.isGameOver()) return null
-            val res = stockfish.analyzeSync(after, movetimeMs = 150, multipv = 1, elo = elo)
-            val bm = res.bestMove ?: return null
-            val mv = after.parseUciMove(bm) ?: return null
-            return bm to "Premove ${after.toSan(mv)} · đối thủ chỉ có ${pos.toSan(only)}"
-        }
-        return MoveQualityClassifier.findMatingPremove(pos)
-    }
-
-    private fun inferGeometricHighlightMove(pos: ChessPosition, hl: Pair<Int, Int>?): Pair<String, Boolean>? {
-        if (hl == null) return null
-        val p1 = pos.pieceAt(hl.first)
-        val p2 = pos.pieceAt(hl.second)
-        if ((p1 == '.') == (p2 == '.')) return null
-        val src = if (p1 == '.') hl.first else hl.second
-        val dst = if (p1 == '.') hl.second else hl.first
-        val movedPiece = pos.pieceAt(dst)
-        if (!ChessPosition.matchesMoveGeometry(movedPiece, src, dst)) return null
-        val uci = "${ChessPosition.squareName(src)}${ChessPosition.squareName(dst)}"
-        val nextWhiteToMove = !movedPiece.isUpperCase()
-        return uci to nextWhiteToMove
-    }
-
-    private fun inferGeometricHighlightMoveUci(boardFen: String, hl: Pair<Int, Int>?): String? {
-        val pos = ChessPosition.fromFen("$boardFen w - - 0 1") ?: return null
-        return inferGeometricHighlightMove(pos, hl)?.first
-    }
-
-    private fun resolveSyncTurn(
-        boardFen: String,
-        hl: Pair<Int, Int>?,
-        isManualUserSync: Boolean,
-        prevBoardFen: String,
-        prevWhiteToMove: Boolean,
-        wasSynced: Boolean
-    ): Boolean {
-        val pos = ChessPosition.fromFen("$boardFen w - - 0 1") ?: return true
-        if (pos.isInCheck(true)) return true
-        if (pos.isInCheck(false)) return false
-
-        val playerIsWhite = vision.orientation == "white"
-        val geoHl = inferGeometricHighlightMove(pos, hl)
-        if (geoHl != null) {
-            val hlNextTurn = geoHl.second
-            if (isManualUserSync && wasSynced && boardFen == prevBoardFen &&
-                prevWhiteToMove == hlNextTurn && prevWhiteToMove != playerIsWhite
-            ) {
-                return playerIsWhite
-            }
-            return hlNextTurn
-        }
-        return playerIsWhite
-    }
-
-    private fun extractBoardThumb48(pixels: IntArray, w: Int, h: Int, norm: NormalizedRect): IntArray? {
-        val thumbSize = 48
-        val left = (norm.left * w).roundToInt().coerceIn(0, w - 1)
-        val top = (norm.top * h).roundToInt().coerceIn(0, h - 1)
-        val right = (norm.right * w).roundToInt().coerceIn(1, w)
-        val bottom = (norm.bottom * h).roundToInt().coerceIn(1, h)
-        val rw = right - left
-        val rh = bottom - top
-        if (rw < 32 || rh < 32) return null
-
-        val small = IntArray(thumbSize * thumbSize)
-        val stepX = rw.toFloat() / thumbSize
-        val stepY = rh.toFloat() / thumbSize
-        for (y in 0 until thumbSize) {
-            val py = (top + (y + 0.5f) * stepY).toInt().coerceIn(0, h - 1)
-            val rowOff = py * w
-            for (x in 0 until thumbSize) {
-                val px = (left + (x + 0.5f) * stepX).toInt().coerceIn(0, w - 1)
-                small[y * thumbSize + x] = pixels[rowOff + px]
-            }
-        }
-        return small
-    }
-
-    private fun maxSquareDiff48(a: IntArray, b: IntArray): Float {
-        var maxSq = 0f
-        for (sr in 0 until 8) {
-            val yBase = sr * 6
-            for (sc in 0 until 8) {
-                val xBase = sc * 6
-                var sqSum = 0
-                for (dy in 1..4) {
-                    val rowOff = (yBase + dy) * 48 + xBase
-                    for (dx in 1..4) {
-                        val c1 = a[rowOff + dx]
-                        val c2 = b[rowOff + dx]
-                        sqSum += abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF)) +
-                            abs(((c1 shr 8) and 0xFF) - ((c2 shr 8) and 0xFF)) +
-                            abs((c1 and 0xFF) - (c2 and 0xFF))
-                    }
-                }
-                val sqMean = sqSum / 48f
-                if (sqMean > maxSq) maxSq = sqMean
-            }
-        }
-        return maxSq
     }
 
     private fun makeSitePill(label: String, onClick: () -> Unit): TextView {

@@ -3,6 +3,7 @@ package com.duckchess.live.overlay
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -51,11 +52,18 @@ class BoardOverlayView(context: Context) : View(context) {
         isFakeBoldText = true
     }
     private val nudgePaint = Paint()
+    private val replyLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.rgb(179, 157, 219)
+        pathEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f)
+    }
 
     private var boardNormRect: NormalizedRect? = null
     private var orientation: String = "white"
     private var showArrows: Boolean = true
     private var showEvalBar: Boolean = true
+    private var showReplyArrow: Boolean = true
     private var arrowAlpha: Int = 224
     private var evaluation: EvalScore? = null
     private var suggestions: List<MoveSuggestion> = emptyList()
@@ -109,13 +117,15 @@ class BoardOverlayView(context: Context) : View(context) {
         orientation: String,
         showArrows: Boolean,
         showEvalBar: Boolean,
-        arrowOpacityPercent: Int
+        arrowOpacityPercent: Int,
+        showReplyArrow: Boolean = true
     ) {
         this.suggestions = suggestions
         this.evaluation = evaluation
         this.orientation = if (orientation == "black") "black" else "white"
         this.showArrows = showArrows
         this.showEvalBar = showEvalBar
+        this.showReplyArrow = showReplyArrow
         this.arrowAlpha = ((arrowOpacityPercent.coerceIn(20, 100) / 100f) * 255f).toInt().coerceIn(40, 255)
         this.suppressArrowsTemporarily = false
         invalidate()
@@ -155,6 +165,46 @@ class BoardOverlayView(context: Context) : View(context) {
         // Arrows
         if (!showArrows || suppressArrowsTemporarily || suggestions.isEmpty()) return
         val cell = min(bw, bh) / 8f
+
+        // Optional subtle dashed opponent reply arrow (PV[1]) beneath top suggestion
+        if (showReplyArrow) {
+            val topSuggestion = suggestions.firstOrNull()
+            val replyUci = if (topSuggestion != null && topSuggestion.category != MoveCategory.PREMOVE) {
+                topSuggestion.pvUci.getOrNull(1)
+            } else null
+            if (replyUci != null && replyUci.length >= 4) {
+                val rp1 = squareCenter(replyUci.substring(0, 2), left, top, bw, bh)
+                val rp2 = squareCenter(replyUci.substring(2, 4), left, top, bw, bh)
+                if (rp1 != null && rp2 != null) {
+                    val rdx = rp2[0] - rp1[0]
+                    val rdy = rp2[1] - rp1[1]
+                    val rlen = hypot(rdx.toDouble(), rdy.toDouble()).toFloat()
+                    if (rlen >= 1f) {
+                        val rux = rdx / rlen
+                        val ruy = rdy / rlen
+                        val rTipX = rp2[0] - rux * (cell * 0.14f)
+                        val rTipY = rp2[1] - ruy * (cell * 0.14f)
+                        val rEndX = rTipX - rux * (cell * 0.18f)
+                        val rEndY = rTipY - ruy * (cell * 0.18f)
+                        replyLinePaint.alpha = (arrowAlpha * 0.55f).toInt().coerceIn(45, 165)
+                        replyLinePaint.strokeWidth = max(dp(2.5f), cell * 0.07f)
+                        canvas.drawLine(rp1[0], rp1[1], rEndX, rEndY, replyLinePaint)
+
+                        val rnx = -ruy * (cell * 0.14f)
+                        val rny = rux * (cell * 0.14f)
+                        val rHead = Path().apply {
+                            moveTo(rTipX, rTipY)
+                            lineTo(rEndX + rnx, rEndY + rny)
+                            lineTo(rEndX - rnx, rEndY - rny)
+                            close()
+                        }
+                        fillPaint.color = Color.rgb(179, 157, 219)
+                        fillPaint.alpha = (arrowAlpha * 0.62f).toInt().coerceIn(55, 175)
+                        canvas.drawPath(rHead, fillPaint)
+                    }
+                }
+            }
+        }
 
         // Draw from back to front so top suggestion renders on top
         for (idx in suggestions.indices.reversed()) {

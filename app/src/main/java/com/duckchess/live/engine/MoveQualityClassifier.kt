@@ -5,12 +5,21 @@ import com.duckchess.live.model.EngineLine
 import com.duckchess.live.model.EvalScore
 import com.duckchess.live.model.EvalType
 import com.duckchess.live.model.MoveCategory
+import com.duckchess.live.model.MoveRecord
 import com.duckchess.live.model.MoveSuggestion
+import com.duckchess.live.model.PlayedMoveQuality
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Exact port of Desktop duckchess v1.2 move quality classification:
+ * Move quality classification for both candidate suggestions and played moves:
  * - Sacrificial Brilliant (!!) with depth >= 12 & decisive PV1-PV2 gap
  * - Best (★ / ✓) and Good (✓) tiers
+ * - Played move grading (BOOK / BRILLIANT / GREAT / BEST / EXCELLENT / GOOD / INACCURACY / MISTAKE / BLUNDER)
+ * - Lichess-style side accuracy percentage
  * - Forced-reply & all-replies-mate Premove finder
  */
 object MoveQualityClassifier {
@@ -24,18 +33,92 @@ object MoveQualityClassifier {
     )
 
     fun scoreForSideToMove(pos: ChessPosition, eval: EvalScore?): Int? {
+        return scoreForPerspective(pos.whiteToMove, eval)
+    }
+
+    fun scoreForPerspective(whitePerspective: Boolean, eval: EvalScore?): Int? {
         if (eval == null) return null
-        val sign = if (pos.whiteToMove) 1 else -1
+        val sign = if (whitePerspective) 1 else -1
         return if (eval.type == EvalType.MATE) {
             val relMate = eval.value * sign
             when {
-                relMate > 0 -> 100_000 - kotlin.math.min(9_000, kotlin.math.abs(relMate) * 100)
-                relMate < 0 -> -100_000 + kotlin.math.min(9_000, kotlin.math.abs(relMate) * 100)
+                relMate > 0 -> 100_000 - min(9_000, abs(relMate) * 100)
+                relMate < 0 -> -100_000 + min(9_000, abs(relMate) * 100)
                 else -> 0
             }
         } else {
             eval.value * sign
         }
+    }
+
+    fun classifyPlayedMove(
+        posBefore: ChessPosition,
+        playedUci: String,
+        evalBefore: EvalScore?,
+        evalAfter: EvalScore?,
+        bestMoveUci: String?,
+        secondBestEval: EvalScore? = null,
+        isBookMove: Boolean = false
+    ): Pair<PlayedMoveQuality, Int> {
+        if (isBookMove) return PlayedMoveQuality.BOOK to 0
+        if (evalBefore == null || evalAfter == null) {
+            return (if (bestMoveUci != null && playedUci == bestMoveUci) PlayedMoveQuality.BEST else PlayedMoveQuality.GOOD) to 0
+        }
+
+        val whiteMoved = posBefore.whiteToMove
+        val beforeCp = scoreForPerspective(whiteMoved, evalBefore) ?: 0
+        val afterCp = scoreForPerspective(whiteMoved, evalAfter) ?: 0
+        val rawCpLoss = max(0, beforeCp - afterCp)
+        val displayCpLoss = rawCpLoss.coerceAtMost(2000)
+
+        val winBefore = evalBefore.winPercentFor(whiteMoved)
+        val winAfter = evalAfter.winPercentFor(whiteMoved)
+        val winLoss = max(0.0, winBefore - winAfter)
+
+        val matchedBest = bestMoveUci != null && playedUci.equals(bestMoveUci, ignoreCase = true)
+        if (matchedBest) {
+            if (isSacrifice(posBefore, playedUci) && afterCp >= -15) {
+                return PlayedMoveQuality.BRILLIANT to 0
+            }
+            if (secondBestEval != null) {
+                val secondWin = secondBestEval.winPercentFor(whiteMoved)
+                if (winBefore - secondWin >= 14.0 && winAfter >= 45.0) {
+                    return PlayedMoveQuality.GREAT to 0
+                }
+            }
+            return PlayedMoveQuality.BEST to 0
+        }
+
+        // Missed forced mate or blundered into opponent forced mate
+        val missedMate = evalBefore.type == EvalType.MATE &&
+            (scoreForPerspective(whiteMoved, evalBefore) ?: 0) > 0 &&
+            (scoreForPerspective(whiteMoved, evalAfter) ?: 0) < 500
+        val walkedIntoMate = evalAfter.type == EvalType.MATE &&
+            (scoreForPerspective(whiteMoved, evalAfter) ?: 0) < 0 &&
+            (scoreForPerspective(whiteMoved, evalBefore) ?: 0) > -500
+
+        val quality = when {
+            missedMate || walkedIntoMate || winLoss >= 20.0 || displayCpLoss >= 250 -> PlayedMoveQuality.BLUNDER
+            winLoss >= 10.0 || displayCpLoss >= 120 -> PlayedMoveQuality.MISTAKE
+            winLoss >= 5.0 || displayCpLoss >= 50 -> PlayedMoveQuality.INACCURACY
+            winLoss <= 1.5 && displayCpLoss <= 15 -> PlayedMoveQuality.EXCELLENT
+            else -> PlayedMoveQuality.GOOD
+        }
+        return quality to displayCpLoss
+    }
+
+    fun computeSideAccuracy(moves: List<MoveRecord>, white: Boolean): Int? {
+        val sideMoves = moves.filter { it.whiteMoved == white && it.evalBefore != null && it.evalAfter != null }
+        if (sideMoves.isEmpty()) return null
+        var sum = 0.0
+        for (rec in sideMoves) {
+            val winBefore = rec.evalBefore!!.winPercentFor(white)
+            val winAfter = rec.evalAfter!!.winPercentFor(white)
+            val winLoss = max(0.0, winBefore - winAfter)
+            val moveAcc = (103.1668 * exp(-0.04354 * winLoss) - 3.1669).coerceIn(0.0, 100.0)
+            sum += moveAcc
+        }
+        return (sum / sideMoves.size).roundToInt().coerceIn(0, 100)
     }
 
     fun classifyBestMoveQuality(
@@ -44,7 +127,7 @@ object MoveQualityClassifier {
     ): Pair<MoveCategory, String?> {
         if (lines.size < 2 || lines[0].move.isEmpty()) return MoveCategory.BEST to null
 
-        val minDepth = kotlin.math.min(lines[0].depth, lines[1].depth)
+        val minDepth = min(lines[0].depth, lines[1].depth)
         if (minDepth < 12) return MoveCategory.BEST to null
 
         val topScore = scoreForSideToMove(pos, lines[0].evaluation) ?: return MoveCategory.BEST to null
@@ -88,7 +171,7 @@ object MoveQualityClassifier {
             val loss = if (index == 0) {
                 0
             } else if (score != null && bestScore != null) {
-                kotlin.math.max(0, bestScore - score)
+                max(0, bestScore - score)
             } else {
                 null
             }
@@ -121,6 +204,7 @@ object MoveQualityClassifier {
                 continue
             }
 
+            val pvSanStr = line.pvSan.ifEmpty { pos.formatPvSan(line.pv, maxPlies = 6) }
             val item = MoveSuggestion(
                 move = move,
                 san = line.san,
@@ -128,7 +212,9 @@ object MoveQualityClassifier {
                 evaluation = line.evaluation,
                 depth = line.depth,
                 lossCp = loss,
-                reason = reason
+                reason = reason,
+                pvUci = line.pv,
+                pvSan = pvSanStr
             )
             if (category == MoveCategory.GOOD) good.add(item) else top.add(item)
         }
@@ -179,7 +265,6 @@ object MoveQualityClassifier {
             }
             if (!attackedByCheaperOrHanging) continue
 
-            // Check if an alternative move could have saved that piece
             val savedBefore = pos.legalMoves().any { alt ->
                 if (alt == move) return@any false
                 val altAfter = pos.applyMove(alt)

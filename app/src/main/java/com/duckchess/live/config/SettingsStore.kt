@@ -29,6 +29,8 @@ class SettingsStore private constructor(context: Context) {
             arrowOpacityPercent = prefs.getInt(KEY_ARROW_OPACITY, 88).coerceIn(20, 100),
             showOverlayArrows = prefs.getBoolean(KEY_SHOW_ARROWS, true),
             showOverlayEvalBar = prefs.getBoolean(KEY_SHOW_EVAL_BAR, true),
+            showReplyArrow = prefs.getBoolean(KEY_SHOW_REPLY_ARROW, true),
+            showBlunderAlerts = prefs.getBoolean(KEY_SHOW_BLUNDER_ALERTS, true),
             inAppChessUrl = prefs.getString(KEY_IN_APP_URL, DEFAULT_IN_APP_URL)
                 ?.takeIf { it.isNotBlank() } ?: DEFAULT_IN_APP_URL
         )
@@ -46,6 +48,8 @@ class SettingsStore private constructor(context: Context) {
             .putInt(KEY_ARROW_OPACITY, next.arrowOpacityPercent)
             .putBoolean(KEY_SHOW_ARROWS, next.showOverlayArrows)
             .putBoolean(KEY_SHOW_EVAL_BAR, next.showOverlayEvalBar)
+            .putBoolean(KEY_SHOW_REPLY_ARROW, next.showReplyArrow)
+            .putBoolean(KEY_SHOW_BLUNDER_ALERTS, next.showBlunderAlerts)
             .putString(KEY_IN_APP_URL, next.inAppChessUrl)
             .apply()
         for (l in listeners) {
@@ -72,6 +76,8 @@ class SettingsStore private constructor(context: Context) {
         private const val KEY_ARROW_OPACITY = "display_arrow_opacity"
         private const val KEY_SHOW_ARROWS = "display_show_arrows"
         private const val KEY_SHOW_EVAL_BAR = "display_show_eval_bar"
+        private const val KEY_SHOW_REPLY_ARROW = "display_show_reply_arrow"
+        private const val KEY_SHOW_BLUNDER_ALERTS = "display_show_blunder_alerts"
         private const val KEY_IN_APP_URL = "in_app_chess_url"
         private const val DEFAULT_IN_APP_URL = "https://www.chess.com/play/online"
 

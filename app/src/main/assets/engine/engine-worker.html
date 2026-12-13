@@ -28,6 +28,14 @@
     } catch (e) {}
   }
 
+  function flushPending(targetWorker) {
+    if (!targetWorker || pendingCmds.length === 0) return;
+    for (var i = 0; i < pendingCmds.length; i++) {
+      targetWorker.postMessage(pendingCmds[i]);
+    }
+    pendingCmds.length = 0;
+  }
+
   function spawnWorker(scriptUrl) {
     try {
       var w = new Worker(scriptUrl);
@@ -41,11 +49,7 @@
           usingJsFallback = true;
           try { w.terminate(); } catch (e) {}
           worker = spawnWorker("https://duckchess.local/stockfish.js");
-          if (worker) {
-            for (var i = 0; i < pendingCmds.length; i++) {
-              worker.postMessage(pendingCmds[i]);
-            }
-          }
+          flushPending(worker);
           return;
         }
         emitError(err && err.message ? err.message : "worker error");
@@ -66,7 +70,7 @@
   if (!hasWasm) usingJsFallback = true;
 
   window.sendUci = function(cmd) {
-    if (!gotAnyUci && pendingCmds.length < 16) {
+    if (!gotAnyUci && pendingCmds.length < 32) {
       pendingCmds.push(cmd);
     }
     if (worker) {

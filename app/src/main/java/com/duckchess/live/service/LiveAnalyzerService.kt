@@ -6,13 +6,11 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -30,17 +28,14 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import com.duckchess.live.R
-import com.duckchess.live.chess.ChessPosition
 import com.duckchess.live.chess.GameStateTracker
-import com.duckchess.live.chess.OpeningBook
 import com.duckchess.live.config.SettingsListener
 import com.duckchess.live.config.SettingsStore
-import com.duckchess.live.engine.MoveQualityClassifier
 import com.duckchess.live.engine.StockfishUciEngine
-import com.duckchess.live.model.AnalysisSnapshot
+import com.duckchess.live.model.EvalScore
 import com.duckchess.live.model.LiveSettings
 import com.duckchess.live.model.LiveStateRepository
-import com.duckchess.live.model.MoveCategory
+import com.duckchess.live.model.LiveStatusSnapshot
 import com.duckchess.live.model.MoveSuggestion
 import com.duckchess.live.model.NormalizedRect
 import com.duckchess.live.overlay.BoardOverlayView
@@ -49,9 +44,7 @@ import com.duckchess.live.ui.InAppChessActivity
 import com.duckchess.live.ui.LiveMainActivity
 import com.duckchess.live.vision.BoardDetector
 import com.duckchess.live.vision.DuckVisionEngine
-import com.duckchess.live.vision.GeometricArrowMask
 import java.io.File
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -62,6 +55,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private lateinit var stockfish: StockfishUciEngine
     private lateinit var vision: DuckVisionEngine
     private val gameTracker = GameStateTracker()
+    private lateinit var session: LiveChessSession
 
     private var windowManager: WindowManager? = null
     private var displayManager: DisplayManager? = null
@@ -86,25 +80,16 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private var pendingManualSync = false
 
     @Volatile
-    private var hasValidBoardSync = false
-
-    @Volatile
     private var hideOverlaysUntilMs = 0L
-
-    @Volatile
-    private var detectedNormRect: NormalizedRect? = null
-
-    @Volatile
-    private var currentSuggestions: List<MoveSuggestion> = emptyList()
-
-    @Volatile
-    private var currentArrowMask: BooleanArray? = null
 
     @Volatile
     private var overlayViewportW = 0
 
     @Volatile
     private var overlayViewportH = 0
+
+    @Volatile
+    private var overlayBaselineRefreshAtMs = 0L
 
     private var realScreenW = 1080
     private var realScreenH = 2400
@@ -113,26 +98,13 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private var capH = 1200
 
     private var latestFrameBitmap: Bitmap? = null
+    private var reusablePixels: IntArray = IntArray(0)
     private var latestFrameTimestampMs = 0L
     private var syncRequestedAtMs = 0L
-    private var prevFrameThumb: IntArray? = null
-    private var lastEvaluatedThumb: IntArray? = null
-    private var staticSinceMs = 0L
-    private var lastAutoProbeMs = 0L
-    private var lastHeartbeatMs = 0L
-    private var needsFollowUpCheck = false
-    private var arrowsTemporarilySuppressed = false
-    private var arrowSuppressedOnceForCurrentMove = false
-    private var rejectedWithArrowsCount = 0
-    private var consecutiveRejectedLiveFrames = 0
     private var consecutiveBlackProbes = 0
-    private var pendingConfirmFen: String? = null
-
-    @Volatile
-    private var overlayBaselineRefreshAtMs = 0L
 
     private val failsafeUnsuppressArrowsRunnable = Runnable {
-        arrowsTemporarilySuppressed = false
+        session.arrowsTemporarilySuppressed = false
         boardOverlayView?.setArrowsSuppressed(false)
         boardOverlayView?.nudgeCompositorFlush()
     }
@@ -158,6 +130,69 @@ class LiveAnalyzerService : Service(), SettingsListener {
         settingsStore = SettingsStore.get(this)
         stockfish = StockfishUciEngine(this)
         vision = DuckVisionEngine(File(filesDir, "theme_bank_v1.json"))
+
+        session = LiveChessSession(
+            settingsStore = settingsStore,
+            stockfish = stockfish,
+            vision = vision,
+            gameTracker = gameTracker,
+            callbacks = object : LiveChessSession.HostCallbacks {
+                override fun onBoardRectChanged(norm: NormalizedRect?) {
+                    boardOverlayView?.setBoardNormRect(norm)
+                }
+
+                override fun onDisplayUpdated(
+                    suggestions: List<MoveSuggestion>,
+                    evaluation: EvalScore?,
+                    orientation: String
+                ) {
+                    val cfg = settingsStore.settings
+                    boardOverlayView?.updateDisplay(
+                        suggestions = suggestions,
+                        evaluation = evaluation,
+                        orientation = orientation,
+                        showArrows = cfg.showOverlayArrows,
+                        showEvalBar = cfg.showOverlayEvalBar,
+                        arrowOpacityPercent = cfg.arrowOpacityPercent,
+                        showReplyArrow = cfg.showReplyArrow
+                    )
+                }
+
+                override fun onRenderHud(snapshot: LiveStatusSnapshot) {
+                    floatingHudView?.render(snapshot)
+                }
+
+                override fun onAvoidBoardOverlap(norm: NormalizedRect) {
+                    floatingHudView?.avoidBoardOverlap(norm, realScreenH)
+                }
+
+                override fun onRestoreOverlaysAfterSync() {
+                    restoreOverlaysAfterSync()
+                }
+
+                override fun onRequestCompositorNudge() {
+                    requestCompositorNudge()
+                }
+
+                override fun onSuppressArrowsForCleanRead() {
+                    suppressOverlayArrowsForCleanRead()
+                }
+
+                override fun onRestoreSuppressedArrowsIfUnchanged() {
+                    restoreSuppressedArrowsIfUnchanged()
+                    overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
+                }
+
+                override fun onScheduleOverlayBaselineRefresh() {
+                    overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
+                }
+
+                override fun onTriggerDelayedSync(delayMs: Long) {
+                    triggerCleanSync(delayMs)
+                }
+            }
+        )
+
         displayManager = getSystemService(DISPLAY_SERVICE) as? DisplayManager
         displayManager?.registerDisplayListener(displayListener, mainHandler)
 
@@ -219,18 +254,18 @@ class LiveAnalyzerService : Service(), SettingsListener {
         mainHandler.post {
             val snap = LiveStateRepository.current
             boardOverlayView?.updateDisplay(
-                suggestions = currentSuggestions,
+                suggestions = session.currentSuggestions,
                 evaluation = snap.analysis?.evaluation,
                 orientation = snap.orientation,
                 showArrows = settings.showOverlayArrows,
                 showEvalBar = settings.showOverlayEvalBar,
-                arrowOpacityPercent = settings.arrowOpacityPercent
+                arrowOpacityPercent = settings.arrowOpacityPercent,
+                showReplyArrow = settings.showReplyArrow
             )
             floatingHudView?.render(snap)
         }
-        // Re-analyze current position immediately when Elo / Opening / Depth changes
         if (mediaProjection != null && gameTracker.position.toFen() == LiveStateRepository.current.fen) {
-            runEngineForCurrentPosition()
+            session.runEngineForCurrentPosition()
         }
     }
 
@@ -250,7 +285,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
             Notification.Builder(this)
         }
         val notif = builder
-            .setContentTitle("duckchess đang theo dõi trực tiếp")
+            .setContentTitle("duckchess v3.0 đang theo dõi trực tiếp")
             .setContentText("Bấm ↻ trên khung nổi để đồng bộ bàn cờ")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(openApp)
@@ -351,7 +386,6 @@ class LiveAnalyzerService : Service(), SettingsListener {
             @Suppress("DEPRECATION")
             windowManager?.defaultDisplay?.getRealMetrics(dm)
         }
-        // Cross-check orientation with fullscreen overlay window when BlueStacks rotates
         val vw = overlayViewportW
         val vh = overlayViewportH
         if (vw >= 360 && vh >= 360 && dm.widthPixels > 0 && dm.heightPixels > 0) {
@@ -386,7 +420,6 @@ class LiveAnalyzerService : Service(), SettingsListener {
         val handler = Handler(thread.looper)
         captureHandler = handler
 
-        // Android 14+ (API 34+) REQUIRES registerCallback BEFORE createVirtualDisplay
         proj.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 mainHandler.post {
@@ -480,7 +513,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private fun restoreOverlaysAfterSync() {
         mainHandler.removeCallbacks(failsafeRestoreRunnable)
         mainHandler.removeCallbacks(failsafeUnsuppressArrowsRunnable)
-        arrowsTemporarilySuppressed = false
+        session.arrowsTemporarilySuppressed = false
         boardOverlayView?.setArrowsSuppressed(false)
         boardOverlayView?.alpha = 1f
         floatingHudView?.alpha = 1f
@@ -498,7 +531,6 @@ class LiveAnalyzerService : Service(), SettingsListener {
         var img: Image? = null
         try {
             if (LiveStateRepository.isMainActivityVisible) {
-                // Pause screen scanning while user is inside duckchess main UI
                 nextDelay = 220L
                 return
             }
@@ -507,7 +539,6 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 return
             }
             if (System.currentTimeMillis() < hideOverlaysUntilMs) {
-                // Wait for compositor to hide overlays cleanly before capturing sync/clean frame
                 nextDelay = 40L
                 return
             }
@@ -538,7 +569,6 @@ class LiveAnalyzerService : Service(), SettingsListener {
             }
 
             if (pendingSync) {
-                // Ensure we have a post-hide frame if overlays were just hidden; nudge once if needed
                 if (!gotFreshImage && latestFrameTimestampMs < syncRequestedAtMs && (now - syncRequestedAtMs) < 280L) {
                     requestCompositorNudge()
                     nextDelay = 45L
@@ -548,38 +578,38 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 pendingSync = false
                 pendingManualSync = false
                 handleSyncFrame(bmp, isManualUserSync = isManual)
-                staticSinceMs = now
-            } else if (!hasValidBoardSync) {
-                if (now - lastAutoProbeMs >= 750L) {
-                    lastAutoProbeMs = now
+                session.staticSinceMs = now
+            } else if (!session.hasValidBoardSync) {
+                if (now - session.lastAutoProbeMs >= 750L) {
+                    session.lastAutoProbeMs = now
                     requestCompositorNudge()
                     if (isFrameBlackedOut(bmp)) {
                         recordBlackFrameObservation(isBlack = true)
                     } else {
                         recordBlackFrameObservation(isBlack = false)
-                        val probe = BoardDetector.locateBoard(bmp)
-                        val curThumb = extractBoardThumb48(bmp)
-                        val prevEval = lastEvaluatedThumb
-                        val moved = curThumb == null || prevEval == null || maxSquareDiff48(prevEval, curThumb) > 2.5f
-                        if (probe != null && (detectedNormRect == null || moved)) {
-                            lastEvaluatedThumb = curThumb
+                        val pixels = copyBitmapPixels(bmp)
+                        val probe = BoardDetector.locateBoard(pixels, bmp.width, bmp.height)
+                        val curThumb = session.extractBoardThumb48(bmp)
+                        val prevEval = session.lastEvaluatedThumb
+                        val moved = curThumb == null || prevEval == null || session.maxSquareDiff48(prevEval, curThumb) > 2.5f
+                        if (probe != null && (session.detectedNormRect == null || moved)) {
+                            session.lastEvaluatedThumb = curThumb
                             triggerCleanSync(150L)
                         }
                     }
                 }
                 nextDelay = 120L
             } else {
-                val curThumb = extractBoardThumb48(bmp)
+                val curThumb = session.extractBoardThumb48(bmp)
                 if (curThumb != null) {
                     val frameMotion: Float
                     if (gotFreshImage) {
-                        val prevFrame = prevFrameThumb
-                        frameMotion = if (prevFrame != null) maxSquareDiff48(prevFrame, curThumb) else 0f
-                        prevFrameThumb = curThumb
+                        val prevFrame = session.prevFrameThumb
+                        frameMotion = if (prevFrame != null) session.maxSquareDiff48(prevFrame, curThumb) else 0f
+                        session.prevFrameThumb = curThumb
                     } else {
-                        // acquireLatestImage() returned null => SurfaceFlinger confirms 0 pixels changed!
                         frameMotion = 0f
-                        prevFrameThumb = curThumb
+                        session.prevFrameThumb = curThumb
                     }
 
                     val refreshBaselineAt = overlayBaselineRefreshAtMs
@@ -588,30 +618,26 @@ class LiveAnalyzerService : Service(), SettingsListener {
                             if (!gotFreshImage) requestCompositorNudge()
                             nextDelay = 45L
                         } else {
-                            // Lock baseline thumbnail WITH our suggestion arrows drawn so arrows stay rock-solid!
-                            lastEvaluatedThumb = curThumb
+                            session.lastEvaluatedThumb = curThumb
                             overlayBaselineRefreshAtMs = 0L
-                            arrowSuppressedOnceForCurrentMove = false
-                            rejectedWithArrowsCount = 0
+                            session.arrowSuppressedOnceForCurrentMove = false
+                            session.rejectedWithArrowsCount = 0
                         }
                     } else if (frameMotion > 4.2f) {
-                        // Piece or UI animation is actively moving; retain latestFrameBitmap and
-                        // re-check in 45ms so even if the screen goes completely static next, we process it immediately!
-                        staticSinceMs = now
+                        session.staticSinceMs = now
                         nextDelay = 45L
                     } else {
-                        // Board is 100% stationary!
-                        val prevEval = lastEvaluatedThumb
-                        val deltaFromEvaluated = if (prevEval != null) maxSquareDiff48(prevEval, curThumb) else 999f
-                        val heartbeatDue = currentSuggestions.isEmpty() && (now - lastHeartbeatMs) >= 600L
+                        val prevEval = session.lastEvaluatedThumb
+                        val deltaFromEvaluated = if (prevEval != null) session.maxSquareDiff48(prevEval, curThumb) else 999f
+                        val heartbeatDue = session.currentSuggestions.isEmpty() && (now - session.lastHeartbeatMs) >= 600L
 
-                        if (deltaFromEvaluated > 2.4f || needsFollowUpCheck || heartbeatDue) {
-                            if (deltaFromEvaluated > 6.0f && !arrowsTemporarilySuppressed) {
-                                arrowSuppressedOnceForCurrentMove = false
+                        if (deltaFromEvaluated > 2.4f || session.needsFollowUpCheck || heartbeatDue) {
+                            if (deltaFromEvaluated > 6.0f && !session.arrowsTemporarilySuppressed) {
+                                session.arrowSuppressedOnceForCurrentMove = false
                             }
                             handleLiveFrame(bmp, curThumb, now)
-                            nextDelay = if (needsFollowUpCheck) 45L else 60L
-                        } else if (now - staticSinceMs > 2000L) {
+                            nextDelay = if (session.needsFollowUpCheck) 45L else 60L
+                        } else if (now - session.staticSinceMs > 2000L) {
                             nextDelay = 100L
                         }
                     }
@@ -625,6 +651,69 @@ class LiveAnalyzerService : Service(), SettingsListener {
             }
             scheduleNextFrame(nextDelay)
         }
+    }
+
+    private fun copyBitmapPixels(bmp: Bitmap): IntArray {
+        val need = bmp.width * bmp.height
+        if (reusablePixels.size < need) {
+            reusablePixels = IntArray(need)
+        }
+        bmp.getPixels(reusablePixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+        return reusablePixels
+    }
+
+    private fun handleSyncFrame(bmp: Bitmap, isManualUserSync: Boolean) {
+        try {
+            val frameBlack = isFrameBlackedOut(bmp)
+            recordBlackFrameObservation(frameBlack)
+            if (frameBlack) {
+                session.hasValidBoardSync = false
+                session.detectedNormRect = null
+                mainHandler.post {
+                    restoreOverlaysAfterSync()
+                    LiveStateRepository.update {
+                        it.copy(
+                            isProtectedBlackFrame = true,
+                            statusMessage = "App cờ chặn quay màn hình — bấm 🌐 Mở Web Cờ"
+                        )
+                    }
+                    floatingHudView?.render(LiveStateRepository.current)
+                }
+                return
+            }
+            val pixels = copyBitmapPixels(bmp)
+            session.handleSyncPixels(
+                pixels = pixels,
+                w = bmp.width,
+                h = bmp.height,
+                isManualUserSync = isManualUserSync,
+                isOverlayMode = true
+            )
+        } finally {
+            mainHandler.post { restoreOverlaysAfterSync() }
+        }
+    }
+
+    private fun handleLiveFrame(bmp: Bitmap, curThumb: IntArray, nowMs: Long) {
+        val norm = session.detectedNormRect ?: return
+        if (isFrameBlackedOut(bmp)) {
+            recordBlackFrameObservation(true)
+            session.hasValidBoardSync = false
+            session.detectedNormRect = null
+            mainHandler.post { boardOverlayView?.setBoardNormRect(null) }
+            return
+        }
+        recordBlackFrameObservation(false)
+        val pixels = copyBitmapPixels(bmp)
+        session.handleLivePixels(
+            pixels = pixels,
+            w = bmp.width,
+            h = bmp.height,
+            norm = norm,
+            curThumb = curThumb,
+            nowMs = nowMs,
+            isOverlayMode = true
+        )
     }
 
     private fun ensureDisplayMetricsMatch(): Boolean {
@@ -642,8 +731,8 @@ class LiveAnalyzerService : Service(), SettingsListener {
 
         releaseLatestFrameBitmap()
         if (orientationFlipped) {
-            detectedNormRect = null
-            hasValidBoardSync = false
+            session.detectedNormRect = null
+            session.hasValidBoardSync = false
             resetLiveTrackingCache()
         }
 
@@ -667,15 +756,8 @@ class LiveAnalyzerService : Service(), SettingsListener {
     }
 
     private fun resetLiveTrackingCache() {
-        prevFrameThumb = null
-        lastEvaluatedThumb = null
-        needsFollowUpCheck = false
-        arrowsTemporarilySuppressed = false
-        arrowSuppressedOnceForCurrentMove = false
-        rejectedWithArrowsCount = 0
-        consecutiveRejectedLiveFrames = 0
+        session.resetTrackingCache()
         overlayBaselineRefreshAtMs = 0L
-        pendingConfirmFen = null
         mainHandler.post {
             mainHandler.removeCallbacks(failsafeUnsuppressArrowsRunnable)
             boardOverlayView?.setArrowsSuppressed(false)
@@ -683,8 +765,8 @@ class LiveAnalyzerService : Service(), SettingsListener {
     }
 
     private fun suppressOverlayArrowsForCleanRead() {
-        if (arrowsTemporarilySuppressed) return
-        arrowsTemporarilySuppressed = true
+        if (session.arrowsTemporarilySuppressed) return
+        session.arrowsTemporarilySuppressed = true
         hideOverlaysUntilMs = System.currentTimeMillis() + 80L
         mainHandler.post {
             mainHandler.removeCallbacks(failsafeUnsuppressArrowsRunnable)
@@ -696,22 +778,17 @@ class LiveAnalyzerService : Service(), SettingsListener {
 
     private fun restoreSuppressedArrowsIfUnchanged() {
         mainHandler.removeCallbacks(failsafeUnsuppressArrowsRunnable)
-        if (!arrowsTemporarilySuppressed) {
+        if (!session.arrowsTemporarilySuppressed) {
             mainHandler.post { boardOverlayView?.setArrowsSuppressed(false) }
             return
         }
-        arrowsTemporarilySuppressed = false
+        session.arrowsTemporarilySuppressed = false
         mainHandler.post {
             boardOverlayView?.setArrowsSuppressed(false)
             boardOverlayView?.nudgeCompositorFlush()
         }
     }
 
-    /**
-     * Detects when an external app (e.g. native Chess.com Android APK) enforces FLAG_SECURE
-     * or Android 14 single-app projection goes blank, causing SurfaceFlinger to deliver
-     * an all-black (#000000) VirtualDisplay frame outside our own FloatingHudView region.
-     */
     private fun isFrameBlackedOut(bmp: Bitmap): Boolean {
         val bw = bmp.width
         val bh = bmp.height
@@ -778,594 +855,13 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     LiveStateRepository.update {
                         it.copy(
                             isProtectedBlackFrame = false,
-                            statusMessage = if (hasValidBoardSync) it.statusMessage else "Đang tự tìm bàn cờ — hãy mở ván cờ…"
+                            statusMessage = if (session.hasValidBoardSync) it.statusMessage else "Đang tự tìm bàn cờ — hãy mở ván cờ…"
                         )
                     }
                     floatingHudView?.render(LiveStateRepository.current)
                 }
             }
         }
-    }
-
-    private fun handleSyncFrame(bmp: Bitmap, isManualUserSync: Boolean = false) {
-        try {
-            val prevBoardFen = gameTracker.position.boardFen()
-            val prevWhiteToMove = gameTracker.position.whiteToMove
-            val wasSynced = hasValidBoardSync
-
-            resetLiveTrackingCache()
-            val frameBlack = isFrameBlackedOut(bmp)
-            recordBlackFrameObservation(frameBlack)
-            val rect = if (frameBlack) null else resolveBoardRect(bmp)
-            if (rect == null) {
-                hasValidBoardSync = false
-                detectedNormRect = null
-                val blocked = frameBlack || LiveStateRepository.current.isProtectedBlackFrame
-                mainHandler.post {
-                    restoreOverlaysAfterSync()
-                    LiveStateRepository.update {
-                        it.copy(
-                            isProtectedBlackFrame = blocked,
-                            statusMessage = if (blocked) {
-                                "App cờ chặn quay màn hình — bấm 🌐 Mở Web Cờ"
-                            } else {
-                                "Đang tự tìm bàn cờ — hãy mở ván cờ…"
-                            }
-                        )
-                    }
-                    floatingHudView?.render(LiveStateRepository.current)
-                }
-                return
-            }
-
-            val norm = NormalizedRect(
-                rect.left.toFloat() / bmp.width,
-                rect.top.toFloat() / bmp.height,
-                rect.right.toFloat() / bmp.width,
-                rect.bottom.toFloat() / bmp.height
-            )
-            detectedNormRect = norm
-
-            val canonical = vision.cropAndCanonicalize(bmp, rect)
-            val opening = vision.inferOpeningPosition(canonical, maxPlies = 5, arrowMask = null)
-
-            if (opening != null) {
-                val pos = ChessPosition.fromFen(opening.fen) ?: ChessPosition.start()
-                vision.calibrate(canonical, pos.boardFen(), opening.orientation, arrowMask = null)
-                gameTracker.reset(pos, opening.movesUci.lastOrNull())
-                hasValidBoardSync = true
-                lastEvaluatedThumb = extractBoardThumb48(bmp)
-                val statusMsg = if (opening.movesUci.isEmpty()) {
-                    "Đã đồng bộ bàn đầu · Tự học bộ cờ"
-                } else {
-                    "Đã đồng bộ (${opening.movesUci.size} nước đầu) · Tự học bộ cờ"
-                }
-                publishPositionUpdate(norm, statusMsg)
-                runEngineForCurrentPosition()
-                return
-            }
-
-            // Mid-game 100% auto sync: auto-select learned/built-in theme + auto-detect White/Black orientation
-            vision.selectBestTheme(canonical, arrowMask = null, keepOrientation = false)
-            var rec = vision.recognize(canonical, arrowMask = null)
-            val reconciled = gameTracker.reconcilePiecePlacement(
-                observedBoardFen = rec.boardFen,
-                highlightedSquares = rec.highlightedPair,
-                singleHighlightSquare = rec.singleHighlightSquare,
-                observedWhiteMask = rec.whiteBitboard,
-                observedBlackMask = rec.blackBitboard,
-                maxSquareMismatches = 1,
-                maxPlies = 4,
-                allowFuzzyOrMultiPlyCommit = true
-            )
-
-            val needFullResync = if (isManualUserSync) {
-                // On an explicit user tap of ↻, NEVER skip resync when UNCHANGED (fixes stuck "Chờ đối thủ"!)
-                reconciled.outcome != GameStateTracker.Outcome.ADVANCED
-            } else {
-                if (reconciled.outcome == GameStateTracker.Outcome.UNCHANGED) {
-                    gameTracker.correctTurnFromHighlight(rec.highlightedPair)
-                    false
-                } else {
-                    reconciled.outcome != GameStateTracker.Outcome.ADVANCED
-                }
-            }
-
-            if (!needFullResync) {
-                gameTracker.correctTurnFromHighlight(rec.highlightedPair)
-            } else {
-                var inferredTurn = resolveSyncTurn(
-                    boardFen = rec.boardFen,
-                    hl = rec.highlightedPair,
-                    isManualUserSync = isManualUserSync,
-                    prevBoardFen = prevBoardFen,
-                    prevWhiteToMove = prevWhiteToMove,
-                    wasSynced = wasSynced
-                )
-                var lm = inferGeometricHighlightMoveUci(rec.boardFen, rec.highlightedPair)
-                var synced = gameTracker.resyncPiecePlacement(rec.boardFen, inferredTurn, lm)
-
-                // Automatic opposite-orientation fallback for sparse endgames
-                if (!synced) {
-                    val altOri = if (vision.orientation == "white") "black" else "white"
-                    vision.orientation = altOri
-                    rec = vision.recognize(canonical, arrowMask = null)
-                    inferredTurn = resolveSyncTurn(
-                        boardFen = rec.boardFen,
-                        hl = rec.highlightedPair,
-                        isManualUserSync = isManualUserSync,
-                        prevBoardFen = prevBoardFen,
-                        prevWhiteToMove = prevWhiteToMove,
-                        wasSynced = wasSynced
-                    )
-                    lm = inferGeometricHighlightMoveUci(rec.boardFen, rec.highlightedPair)
-                    synced = gameTracker.resyncPiecePlacement(rec.boardFen, inferredTurn, lm)
-                }
-
-                if (!synced) {
-                    hasValidBoardSync = false
-                    mainHandler.post {
-                        restoreOverlaysAfterSync()
-                        LiveStateRepository.update {
-                            it.copy(
-                                boardNormRect = norm,
-                                learnedThemeCount = vision.learnedThemeCount,
-                                statusMessage = "Chưa rõ thế cờ — hãy mở bàn cờ rõ nét và bấm ↻"
-                            )
-                        }
-                        boardOverlayView?.setBoardNormRect(norm)
-                        floatingHudView?.render(LiveStateRepository.current)
-                    }
-                    return
-                }
-            }
-            hasValidBoardSync = true
-            lastEvaluatedThumb = extractBoardThumb48(bmp)
-            val syncLabel = if (isManualUserSync) {
-                "Đã đồng bộ lại (${if (gameTracker.position.whiteToMove) "Lượt Trắng" else "Lượt Đen"})"
-            } else {
-                "Đã tự đồng bộ giữa ván"
-            }
-            publishPositionUpdate(norm, syncLabel)
-            runEngineForCurrentPosition()
-        } finally {
-            mainHandler.post { restoreOverlaysAfterSync() }
-        }
-    }
-
-    private fun handleLiveFrame(bmp: Bitmap, curThumb: IntArray, nowMs: Long) {
-        lastHeartbeatMs = nowMs
-        val norm = detectedNormRect ?: return
-        val rect = Rect(
-            (norm.left * bmp.width).roundToInt().coerceIn(0, bmp.width - 1),
-            (norm.top * bmp.height).roundToInt().coerceIn(0, bmp.height - 1),
-            (norm.right * bmp.width).roundToInt().coerceIn(1, bmp.width),
-            (norm.bottom * bmp.height).roundToInt().coerceIn(1, bmp.height)
-        )
-        if (rect.width() < 64 || rect.height() < 64) return
-
-        val canonical = vision.cropAndCanonicalize(bmp, rect)
-        val activeMask = if (arrowsTemporarilySuppressed) null else currentArrowMask
-        val rec = vision.recognize(canonical, activeMask)
-
-        // Instant detection of New Game / Board Reset (32 pieces restored after captures)
-        val obsCount = java.lang.Long.bitCount(rec.occupiedBitboard)
-        val curCount = java.lang.Long.bitCount(gameTracker.position.occupiedBitboard)
-        if (obsCount == 32 && curCount <= 29) {
-            triggerCleanSync(130L)
-            return
-        }
-
-        val secondConfirmReady = (pendingConfirmFen != null && pendingConfirmFen == rec.boardFen)
-        var res = gameTracker.reconcilePiecePlacement(
-            observedBoardFen = rec.boardFen,
-            highlightedSquares = rec.highlightedPair,
-            singleHighlightSquare = rec.singleHighlightSquare,
-            observedWhiteMask = rec.whiteBitboard,
-            observedBlackMask = rec.blackBitboard,
-            maxSquareMismatches = 1,
-            maxPlies = 4,
-            allowFuzzyOrMultiPlyCommit = secondConfirmReady
-        )
-
-        if (res.outcome == GameStateTracker.Outcome.HOLDING_PIECE ||
-            res.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED
-        ) {
-            pendingConfirmFen = null
-            rejectedWithArrowsCount = 0
-            consecutiveRejectedLiveFrames = 0
-            needsFollowUpCheck = false
-            lastEvaluatedThumb = curThumb
-            if (arrowsTemporarilySuppressed) {
-                restoreSuppressedArrowsIfUnchanged()
-                overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
-            }
-            if (res.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED) {
-                mainHandler.post {
-                    LiveStateRepository.update {
-                        it.copy(statusMessage = "Đã đặt Premove · Chờ đối thủ đi")
-                    }
-                    floatingHudView?.render(LiveStateRepository.current)
-                }
-            }
-            return
-        }
-
-        if (res.outcome == GameStateTracker.Outcome.REJECTED && rec.occupiedBitboard != 0L) {
-            res = gameTracker.reconcileOccupancyAndColors(
-                whiteMask = rec.whiteBitboard,
-                blackMask = rec.blackBitboard,
-                highlightedSquares = rec.highlightedPair,
-                singleHighlightSquare = rec.singleHighlightSquare,
-                maxPlies = 4,
-                maxMismatches = 1,
-                allowFuzzyOrMultiPlyCommit = secondConfirmReady
-            )
-            if (res.outcome == GameStateTracker.Outcome.HOLDING_PIECE ||
-                res.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED
-            ) {
-                pendingConfirmFen = null
-                rejectedWithArrowsCount = 0
-                consecutiveRejectedLiveFrames = 0
-                needsFollowUpCheck = false
-                lastEvaluatedThumb = curThumb
-                if (arrowsTemporarilySuppressed) {
-                    restoreSuppressedArrowsIfUnchanged()
-                    overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
-                }
-                return
-            }
-        }
-
-        // Fast auto-switch when starting a new game or flipping colors early (even 32->32 pieces!)
-        if (res.outcome == GameStateTracker.Outcome.REJECTED && obsCount >= 28) {
-            val possibleNewGame = vision.inferOpeningPosition(canonical, maxPlies = 5, arrowMask = activeMask)
-            if (possibleNewGame != null &&
-                (possibleNewGame.orientation != vision.orientation || possibleNewGame.boardFen != gameTracker.position.boardFen())
-            ) {
-                val newPos = ChessPosition.fromFen(possibleNewGame.fen)
-                if (newPos != null) {
-                    vision.calibrate(canonical, newPos.boardFen(), possibleNewGame.orientation, arrowMask = activeMask)
-                    gameTracker.reset(newPos, possibleNewGame.movesUci.lastOrNull())
-                    pendingConfirmFen = null
-                    needsFollowUpCheck = false
-                    arrowsTemporarilySuppressed = false
-                    arrowSuppressedOnceForCurrentMove = false
-                    rejectedWithArrowsCount = 0
-                    lastEvaluatedThumb = curThumb
-                    staticSinceMs = nowMs
-                    publishPositionUpdate(norm, "Tự nhận ván mới (${if (possibleNewGame.orientation == "white") "Quân Trắng" else "Quân Đen"})")
-                    runEngineForCurrentPosition()
-                    return
-                }
-            }
-        }
-
-        when {
-            res.needsSecondConfirmation -> {
-                pendingConfirmFen = rec.boardFen
-                needsFollowUpCheck = true
-                requestCompositorNudge()
-            }
-            res.outcome == GameStateTracker.Outcome.UNCHANGED -> {
-                pendingConfirmFen = null
-                needsFollowUpCheck = false
-                rejectedWithArrowsCount = 0
-                consecutiveRejectedLiveFrames = 0
-                recordBlackFrameObservation(false)
-                lastEvaluatedThumb = curThumb
-                if (arrowsTemporarilySuppressed) {
-                    restoreSuppressedArrowsIfUnchanged()
-                    overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
-                }
-                // Desktop correct_turn_from_highlight: auto-fix stale turn if 2-square highlight proves otherwise
-                if (gameTracker.correctTurnFromHighlight(rec.highlightedPair)) {
-                    publishPositionUpdate(norm, "Đã tự chuẩn hoá lượt đi")
-                    runEngineForCurrentPosition()
-                }
-            }
-            res.outcome == GameStateTracker.Outcome.ADVANCED -> {
-                pendingConfirmFen = null
-                needsFollowUpCheck = false
-                arrowsTemporarilySuppressed = false
-                arrowSuppressedOnceForCurrentMove = false
-                rejectedWithArrowsCount = 0
-                consecutiveRejectedLiveFrames = 0
-                recordBlackFrameObservation(false)
-                lastEvaluatedThumb = curThumb
-                staticSinceMs = nowMs
-                publishPositionUpdate(norm, "Đã nhận ${res.lastMoveSan ?: res.lastMoveUci ?: ""}")
-                runEngineForCurrentPosition()
-            }
-            else -> {
-                // REJECTED or AMBIGUOUS
-                pendingConfirmFen = null
-                needsFollowUpCheck = true
-                consecutiveRejectedLiveFrames++
-                requestCompositorNudge()
-
-                if (isFrameBlackedOut(bmp)) {
-                    recordBlackFrameObservation(true)
-                    hasValidBoardSync = false
-                    detectedNormRect = null
-                    mainHandler.post {
-                        boardOverlayView?.setBoardNormRect(null)
-                    }
-                    return
-                }
-
-                val obsPos = ChessPosition.fromFen("${rec.boardFen} w - - 0 1")
-                val isPlausible = obsPos != null &&
-                    obsPos.isPlausiblePieceCounts() &&
-                    (rec.occupiedBitboard == 0L || rec.occupiedBitboard == obsPos.occupiedBitboard)
-
-                if (currentSuggestions.isNotEmpty() && !arrowsTemporarilySuppressed && !arrowSuppressedOnceForCurrentMove) {
-                    rejectedWithArrowsCount++
-                    if (rejectedWithArrowsCount >= 2) {
-                        arrowSuppressedOnceForCurrentMove = true
-                        rejectedWithArrowsCount = 0
-                        suppressOverlayArrowsForCleanRead()
-                    }
-                } else if (gameTracker.shouldAutoResync(rec.boardFen, isPlausible, nowMs) ||
-                    consecutiveRejectedLiveFrames >= 7
-                ) {
-                    consecutiveRejectedLiveFrames = 0
-                    triggerCleanSync(130L)
-                }
-            }
-        }
-    }
-
-    private fun resolveBoardRect(bmp: Bitmap): Rect? {
-        return BoardDetector.locateBoard(bmp)?.toRect()
-    }
-
-    private fun inferGeometricHighlightMove(pos: ChessPosition, hl: Pair<Int, Int>?): Pair<String, Boolean>? {
-        if (hl == null) return null
-        val p1 = pos.pieceAt(hl.first)
-        val p2 = pos.pieceAt(hl.second)
-        // A valid completed move highlight must have 1 empty origin square and 1 occupied destination square
-        if ((p1 == '.') == (p2 == '.')) return null
-        val src = if (p1 == '.') hl.first else hl.second
-        val dst = if (p1 == '.') hl.second else hl.first
-        val movedPiece = pos.pieceAt(dst)
-        if (!ChessPosition.matchesMoveGeometry(movedPiece, src, dst)) return null
-        val uci = "${ChessPosition.squareName(src)}${ChessPosition.squareName(dst)}"
-        val nextWhiteToMove = !movedPiece.isUpperCase()
-        return uci to nextWhiteToMove
-    }
-
-    private fun inferGeometricHighlightMoveUci(boardFen: String, hl: Pair<Int, Int>?): String? {
-        val pos = ChessPosition.fromFen("$boardFen w - - 0 1") ?: return null
-        return inferGeometricHighlightMove(pos, hl)?.first
-    }
-
-    private fun resolveSyncTurn(
-        boardFen: String,
-        hl: Pair<Int, Int>?,
-        isManualUserSync: Boolean,
-        prevBoardFen: String,
-        prevWhiteToMove: Boolean,
-        wasSynced: Boolean
-    ): Boolean {
-        val pos = ChessPosition.fromFen("$boardFen w - - 0 1") ?: return true
-        // 1. If either King is currently in check, the checked side MUST be the side to move!
-        if (pos.isInCheck(true)) return true
-        if (pos.isInCheck(false)) return false
-
-        val playerIsWhite = vision.orientation == "white"
-        val geoHl = inferGeometricHighlightMove(pos, hl)
-        if (geoHl != null) {
-            val hlNextTurn = geoHl.second
-            // If user explicitly pressed ↻ while already stuck on "Chờ đối thủ" on the exact same board,
-            // allow manual ↻ to act as a debug/recovery override to the player's turn!
-            if (isManualUserSync && wasSynced && boardFen == prevBoardFen &&
-                prevWhiteToMove == hlNextTurn && prevWhiteToMove != playerIsWhite
-            ) {
-                return playerIsWhite
-            }
-            return hlNextTurn
-        }
-
-        // 2. Single-square highlight (e.g. CHECKMATE! capture 15...c5xb4) or no highlight:
-        // Default to player's turn so syncing mid-game immediately analyzes & draws arrows for the player!
-        return playerIsWhite
-    }
-
-    private fun publishPositionUpdate(norm: NormalizedRect, statusMsg: String) {
-        val pos = gameTracker.position
-        val checkSq = if (pos.isInCheck(pos.whiteToMove)) {
-            val k = pos.kingSquare(pos.whiteToMove)
-            if (k >= 0) ChessPosition.squareName(k) else null
-        } else null
-
-        currentSuggestions = emptyList()
-        currentArrowMask = null
-
-        mainHandler.post {
-            boardOverlayView?.setBoardNormRect(norm)
-            boardOverlayView?.updateDisplay(
-                suggestions = emptyList(),
-                evaluation = LiveStateRepository.current.analysis?.evaluation,
-                orientation = vision.orientation,
-                showArrows = settingsStore.settings.showOverlayArrows,
-                showEvalBar = settingsStore.settings.showOverlayEvalBar,
-                arrowOpacityPercent = settingsStore.settings.arrowOpacityPercent
-            )
-            floatingHudView?.avoidBoardOverlap(norm, realScreenH)
-            LiveStateRepository.update {
-                it.copy(
-                    fen = pos.toFen(),
-                    boardFen = pos.boardFen(),
-                    orientation = vision.orientation,
-                    whiteToMove = pos.whiteToMove,
-                    fullmoveNumber = pos.fullmoveNumber,
-                    lastMoveUci = gameTracker.lastMoveUci,
-                    checkSquare = checkSq,
-                    statusMessage = statusMsg,
-                    learnedThemeCount = vision.learnedThemeCount,
-                    boardNormRect = norm
-                )
-            }
-            floatingHudView?.render(LiveStateRepository.current)
-        }
-    }
-
-    private fun runEngineForCurrentPosition() {
-        val pos = gameTracker.position
-        val expectedFen = pos.toFen()
-        val cfg = settingsStore.settings
-        val playerIsWhite = vision.orientation == "white"
-        val isPlayerTurn = pos.whiteToMove == playerIsWhite
-
-        val openingKey = if (pos.whiteToMove) cfg.whiteOpeningKey else cfg.blackOpeningKey
-        val movetime = if (isPlayerTurn) cfg.movetimeMs else min(cfg.movetimeMs, 140)
-        val multipv = if (isPlayerTurn) cfg.moveCount else 1
-
-        stockfish.analyzeAsync(pos, movetime, multipv, cfg.elo) { rawSnap ->
-            if (gameTracker.position.toFen() != expectedFen) return@analyzeAsync
-
-            val finalSnap: AnalysisSnapshot = if (isPlayerTurn) {
-                val withOpening = if (openingKey.isNotEmpty()) {
-                    OpeningBook.applyOpeningPreference(pos, rawSnap.suggestions, openingKey)
-                } else {
-                    rawSnap.suggestions
-                }
-                val clipped = withOpening.take(cfg.moveCount)
-                rawSnap.copy(
-                    bestMove = clipped.firstOrNull()?.move ?: rawSnap.bestMove,
-                    bestSan = clipped.firstOrNull()?.san ?: rawSnap.bestSan,
-                    suggestions = clipped
-                )
-            } else {
-                // Opponent's turn: keep EvalBar live + check for smart Premove!
-                val premove = computeSmartPremove(pos, cfg.elo)
-                val premoveList = if (premove != null) {
-                    listOf(
-                        MoveSuggestion(
-                            move = premove.first,
-                            san = premove.first,
-                            category = MoveCategory.PREMOVE,
-                            reason = premove.second
-                        )
-                    )
-                } else emptyList()
-                rawSnap.copy(
-                    bestMove = premove?.first ?: "Chờ đối thủ",
-                    bestSan = premove?.first ?: "Chờ đối thủ",
-                    suggestions = premoveList,
-                    isPremove = premove != null
-                )
-            }
-
-            currentSuggestions = finalSnap.suggestions
-            currentArrowMask = GeometricArrowMask.buildMask(
-                DuckVisionEngine.BOARD_SIZE,
-                vision.orientation,
-                finalSnap.suggestions,
-                cfg.showOverlayArrows
-            )
-
-            mainHandler.post {
-                if (gameTracker.position.toFen() != expectedFen) return@post
-                boardOverlayView?.updateDisplay(
-                    suggestions = finalSnap.suggestions,
-                    evaluation = finalSnap.evaluation,
-                    orientation = vision.orientation,
-                    showArrows = cfg.showOverlayArrows,
-                    showEvalBar = cfg.showOverlayEvalBar,
-                    arrowOpacityPercent = cfg.arrowOpacityPercent
-                )
-                if (finalSnap.suggestions.isNotEmpty() && cfg.showOverlayArrows) {
-                    overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
-                }
-                LiveStateRepository.update {
-                    val topReason = finalSnap.suggestions.firstOrNull()?.reason.orEmpty()
-                    val moveTxt = finalSnap.bestSan ?: finalSnap.bestMove ?: "-"
-                    it.copy(
-                        analysis = finalSnap,
-                        statusMessage = if (isPlayerTurn) {
-                            when {
-                                topReason.contains("Alien Gambit") -> "$topReason: $moveTxt"
-                                topReason == "Trong sách khai cuộc" -> "Sách khai cuộc: $moveTxt"
-                                else -> "Gợi ý: $moveTxt"
-                            }
-                        } else if (finalSnap.isPremove) {
-                            finalSnap.suggestions.firstOrNull()?.reason ?: "Premove sẵn sàng"
-                        } else {
-                            "Lượt đối thủ · Đang theo dõi"
-                        }
-                    )
-                }
-                floatingHudView?.render(LiveStateRepository.current)
-            }
-        }
-    }
-
-    private fun computeSmartPremove(pos: ChessPosition, elo: Int?): Pair<String, String>? {
-        val replies = pos.legalMoves()
-        if (replies.size == 1) {
-            val only = replies[0]
-            val after = pos.applyMove(only)
-            if (after.isGameOver()) return null
-            val res = stockfish.analyzeSync(after, movetimeMs = 150, multipv = 1, elo = elo)
-            val bm = res.bestMove ?: return null
-            val mv = after.parseUciMove(bm) ?: return null
-            return bm to "Premove ${after.toSan(mv)} · đối thủ chỉ có ${pos.toSan(only)}"
-        }
-        return MoveQualityClassifier.findMatingPremove(pos)
-    }
-
-    private fun extractBoardThumb48(bmp: Bitmap): IntArray? {
-        val norm = detectedNormRect ?: return null
-        val thumbSize = 48
-        val rect = Rect(
-            (norm.left * bmp.width).roundToInt().coerceIn(0, bmp.width - 1),
-            (norm.top * bmp.height).roundToInt().coerceIn(0, bmp.height - 1),
-            (norm.right * bmp.width).roundToInt().coerceIn(1, bmp.width),
-            (norm.bottom * bmp.height).roundToInt().coerceIn(1, bmp.height)
-        )
-        if (rect.width() < 32 || rect.height() < 32) return null
-        val small = IntArray(thumbSize * thumbSize)
-        val stepX = rect.width().toFloat() / thumbSize
-        val stepY = rect.height().toFloat() / thumbSize
-        for (y in 0 until thumbSize) {
-            val py = (rect.top + (y + 0.5f) * stepY).toInt().coerceIn(0, bmp.height - 1)
-            for (x in 0 until thumbSize) {
-                val px = (rect.left + (x + 0.5f) * stepX).toInt().coerceIn(0, bmp.width - 1)
-                small[y * thumbSize + x] = bmp.getPixel(px, py)
-            }
-        }
-        return small
-    }
-
-    /**
-     * Maximum per-square mean channel difference (0..255) across all 64 squares of two 48x48 thumbnails.
-     * Detects even a single small pawn move immediately while remaining immune to global averaging dilution.
-     */
-    private fun maxSquareDiff48(a: IntArray, b: IntArray): Float {
-        var maxSq = 0f
-        for (sr in 0 until 8) {
-            val yBase = sr * 6
-            for (sc in 0 until 8) {
-                val xBase = sc * 6
-                var sqSum = 0
-                for (dy in 1..4) {
-                    val rowOff = (yBase + dy) * 48 + xBase
-                    for (dx in 1..4) {
-                        val c1 = a[rowOff + dx]
-                        val c2 = b[rowOff + dx]
-                        sqSum += abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF)) +
-                            abs(((c1 shr 8) and 0xFF) - ((c2 shr 8) and 0xFF)) +
-                            abs((c1 and 0xFF) - (c2 and 0xFF))
-                    }
-                }
-                // 4x4 inner samples * 3 channels = 48 values
-                val sqMean = sqSum / 48f
-                if (sqMean > maxSq) maxSq = sqMean
-            }
-        }
-        return maxSq
     }
 
     private fun imageToBitmap(image: Image): Bitmap? {

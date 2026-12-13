@@ -1,5 +1,7 @@
 package com.duckchess.live.overlay
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -15,10 +17,13 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import com.duckchess.live.R
 import com.duckchess.live.chess.OpeningBook
 import com.duckchess.live.chess.OpeningEntry
+import com.duckchess.live.chess.PgnCodec
 import com.duckchess.live.config.SettingsStore
+import com.duckchess.live.model.LiveStateRepository
 import com.duckchess.live.model.LiveStatusSnapshot
 import com.duckchess.live.model.NormalizedRect
 import kotlin.math.abs
@@ -46,14 +51,17 @@ class FloatingHudView(
 
     private val pillRoot: LinearLayout
     private val blackScreenBanner: TextView
+    private val blunderAlertBanner: TextView
     private val bubbleRoot: LinearLayout
     private lateinit var quickPanel: LinearLayout
     private val summaryText: TextView
     private val statusText: TextView
+    private val pvCompactText: TextView
     private val eloLabel: TextView
     private val eloSeek: SeekBar
     private val arrowsCb: CheckBox
     private val evalBarCb: CheckBox
+    private val replyArrowCb: CheckBox
     private val whiteOpeningBtn: TextView
     private val blackOpeningBtn: TextView
     private lateinit var openingDropdownScroll: ScrollView
@@ -148,6 +156,27 @@ class FloatingHudView(
             }
         )
 
+        // 1c. Blunder / Mistake Alert Banner
+        blunderAlertBanner = TextView(context).apply {
+            setTextColor(Color.parseColor("#FFDAD6"))
+            textSize = 10.2f
+            paint.isFakeBoldText = true
+            visibility = View.GONE
+            maxLines = 2
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#3B1616"))
+                cornerRadius = dp(7).toFloat()
+                setStroke(dp(1), Color.parseColor("#FA412D"))
+            }
+        }
+        addView(
+            blunderAlertBanner,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+            }
+        )
+
         // 2. Quick Settings Popover (Elo + Toggles — 100% auto orientation & board region)
         quickPanel = LinearLayout(context).apply {
             orientation = VERTICAL
@@ -213,7 +242,45 @@ class FloatingHudView(
         }
         togglesRow.addView(arrowsCb)
         togglesRow.addView(evalBarCb)
+        replyArrowCb = CheckBox(context).apply {
+            text = "Đáp trả"
+            isChecked = initSettings.showReplyArrow
+            setTextColor(Color.parseColor("#E8EBE2"))
+            textSize = 11f
+            setOnCheckedChangeListener { _, checked ->
+                settingsStore.update { it.copy(showReplyArrow = checked) }
+            }
+        }
+        togglesRow.addView(replyArrowCb)
         quickPanel.addView(togglesRow)
+
+        pvCompactText = TextView(context).apply {
+            text = "Multi-PV: -"
+            setTextColor(Color.parseColor("#BAC7AE"))
+            textSize = 10f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2), dp(2), dp(2), dp(4))
+        }
+        quickPanel.addView(pvCompactText, LayoutParams(dp(232), LayoutParams.WRAP_CONTENT))
+
+        val copyRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            layoutParams = LayoutParams(dp(232), LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(4)
+            }
+        }
+        val copyFenBtn = makeQuickChip("📋 Copy FEN") {
+            copyToClipboard("FEN", LiveStateRepository.current.fen)
+        }
+        val copyPgnBtn = makeQuickChip("📜 Copy PGN") {
+            val snap = LiveStateRepository.current
+            val pgn = PgnCodec.exportPgn(snap.startingFen, snap.moveHistory)
+            copyToClipboard("PGN", pgn)
+        }
+        copyRow.addView(copyFenBtn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) })
+        copyRow.addView(copyPgnBtn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        quickPanel.addView(copyRow)
 
         // Compact White & Black Opening selectors (overlay-safe inline dropdown — no BadTokenException!)
         whiteOpeningBtn = makeOpeningSelectorButton()
@@ -306,6 +373,23 @@ class FloatingHudView(
             refreshLayoutSafe()
         }
 
+        val alertMsg = snapshot.alertMessage
+        val showAlert = !isCollapsed && !alertMsg.isNullOrBlank() && !shouldShowBanner
+        val alertVis = if (showAlert) View.VISIBLE else View.GONE
+        if (showAlert) {
+            blunderAlertBanner.text = alertMsg
+        }
+        if (blunderAlertBanner.visibility != alertVis) {
+            blunderAlertBanner.visibility = alertVis
+            refreshLayoutSafe()
+        }
+
+        val pvSummary = snapshot.analysis?.pvLines?.take(3)?.joinToString(" · ") { line ->
+            val sc = line.evaluation?.formatText() ?: ""
+            "${line.rank}.${line.san}($sc)"
+        }
+        pvCompactText.text = if (!pvSummary.isNullOrBlank()) "PV: $pvSummary" else "Multi-PV: -"
+
         val cfg = settingsStore.settings
         val eloVal = cfg.elo ?: 3200
         eloLabel.text = if (cfg.elo == null) "Tối đa" else "$eloVal"
@@ -313,6 +397,7 @@ class FloatingHudView(
         if (eloSeek.progress != targetProg) eloSeek.progress = targetProg
         if (arrowsCb.isChecked != cfg.showOverlayArrows) arrowsCb.isChecked = cfg.showOverlayArrows
         if (evalBarCb.isChecked != cfg.showOverlayEvalBar) evalBarCb.isChecked = cfg.showOverlayEvalBar
+        if (replyArrowCb.isChecked != cfg.showReplyArrow) replyArrowCb.isChecked = cfg.showReplyArrow
         refreshOpeningSelectorLabels()
     }
 
@@ -342,6 +427,7 @@ class FloatingHudView(
             openingDropdownScroll.visibility = View.GONE
             quickPanel.visibility = View.GONE
             blackScreenBanner.visibility = View.GONE
+            blunderAlertBanner.visibility = View.GONE
             pillRoot.visibility = View.GONE
             bubbleRoot.visibility = View.VISIBLE
             background = null
@@ -554,6 +640,28 @@ class FloatingHudView(
         } else {
             requestLayout()
             invalidate()
+        }
+    }
+
+    private fun makeQuickChip(label: String, onClick: () -> Unit): TextView {
+        return TextView(context).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#E8EBE2"))
+            textSize = 10f
+            paint.isFakeBoldText = true
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            background = selectorBtnBg(active = false)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun copyToClipboard(label: String, text: String) {
+        try {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+            Toast.makeText(context, "Đã sao chép $label", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
         }
     }
 

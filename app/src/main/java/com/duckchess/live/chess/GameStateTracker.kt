@@ -1,11 +1,15 @@
 package com.duckchess.live.chess
 
+import com.duckchess.live.model.EvalScore
+import com.duckchess.live.model.MoveRecord
+import com.duckchess.live.model.PlayedMoveQuality
 import kotlin.math.abs
 
 /**
- * Tracks legal game state, reconciles noisy 1..4 ply board observations (with bitboard Hamming pruning),
- * protects both own-turn and opponent-turn lifted/dragged pieces and visual premoves,
- * repairs wrong side-to-move from 2-square highlights, and gates mid-game auto-resync safely.
+ * Tracks legal game state, full move history, reconciles noisy 1..4 ply board observations
+ * (with bitboard Hamming pruning), protects both own-turn and opponent-turn lifted/dragged
+ * pieces and visual premoves, repairs wrong side-to-move from 2-square highlights,
+ * and gates mid-game auto-resync safely.
  */
 class GameStateTracker {
     enum class Outcome {
@@ -25,12 +29,19 @@ class GameStateTracker {
         val detail: String? = null,
         val plyCount: Int = 0,
         val wasFuzzy: Boolean = false,
-        val needsSecondConfirmation: Boolean = false
+        val needsSecondConfirmation: Boolean = false,
+        val committedMoves: List<MoveRecord> = emptyList()
     )
 
     @Volatile
     var position: ChessPosition = ChessPosition.start()
         private set
+
+    @Volatile
+    var startingFen: String = ChessPosition.STARTING_FEN
+        private set
+
+    private val history = ArrayList<MoveRecord>()
 
     @Volatile
     var lastMoveUci: String? = null
@@ -46,11 +57,115 @@ class GameStateTracker {
     private var sameRejectedSinceMs = 0L
 
     @Synchronized
+    fun getMoveHistory(): List<MoveRecord> = history.toList()
+
+    @Synchronized
     fun reset(pos: ChessPosition, lastMove: String? = null) {
         position = pos
+        startingFen = pos.toFen()
+        history.clear()
         lastMoveUci = lastMove
         lastMoveSan = null
         clearRejectionState()
+    }
+
+    @Synchronized
+    fun resetFromOpening(movesUci: List<String>) {
+        var cur = ChessPosition.start()
+        startingFen = cur.toFen()
+        history.clear()
+        var lastSan: String? = null
+        var lastUci: String? = null
+        var ply = 0
+        for (uci in movesUci) {
+            val mv = cur.parseUciMove(uci) ?: break
+            val san = cur.toSan(mv)
+            val before = cur.toFen()
+            val whiteMoved = cur.whiteToMove
+            val moveNo = cur.fullmoveNumber
+            val next = cur.applyMove(mv)
+            ply++
+            history.add(
+                MoveRecord(
+                    ply = ply,
+                    moveNumber = moveNo,
+                    whiteMoved = whiteMoved,
+                    uci = mv.uci(),
+                    san = san,
+                    fenBefore = before,
+                    fenAfter = next.toFen(),
+                    quality = PlayedMoveQuality.BOOK
+                )
+            )
+            cur = next
+            lastSan = san
+            lastUci = mv.uci()
+        }
+        position = cur
+        lastMoveUci = lastUci
+        lastMoveSan = lastSan
+        clearRejectionState()
+    }
+
+    @Synchronized
+    fun loadParsedGame(parsed: PgnCodec.ParsedGame) {
+        startingFen = parsed.startingFen
+        history.clear()
+        history.addAll(parsed.moves)
+        position = parsed.finalPosition
+        val last = history.lastOrNull()
+        lastMoveUci = last?.uci
+        lastMoveSan = last?.san
+        clearRejectionState()
+    }
+
+    @Synchronized
+    fun updateMoveEvaluation(
+        ply: Int,
+        evalBefore: EvalScore?,
+        evalAfter: EvalScore?,
+        quality: PlayedMoveQuality?,
+        cpLoss: Int
+    ) {
+        val idx = history.indexOfFirst { it.ply == ply }
+        if (idx >= 0) {
+            val old = history[idx]
+            history[idx] = old.copy(
+                evalBefore = evalBefore ?: old.evalBefore,
+                evalAfter = evalAfter ?: old.evalAfter,
+                quality = quality ?: old.quality,
+                cpLoss = cpLoss
+            )
+        }
+    }
+
+    private fun commitChosenMoves(startPos: ChessPosition, moves: List<ChessPosition.Move>): List<MoveRecord> {
+        var cur = startPos
+        val added = ArrayList<MoveRecord>(moves.size)
+        for (mv in moves) {
+            val san = cur.toSan(mv)
+            val beforeFen = cur.toFen()
+            val whiteMoved = cur.whiteToMove
+            val moveNo = cur.fullmoveNumber
+            val next = cur.applyMove(mv)
+            val rec = MoveRecord(
+                ply = history.size + 1,
+                moveNumber = moveNo,
+                whiteMoved = whiteMoved,
+                uci = mv.uci(),
+                san = san,
+                fenBefore = beforeFen,
+                fenAfter = next.toFen()
+            )
+            history.add(rec)
+            added.add(rec)
+            cur = next
+        }
+        position = cur
+        lastMoveUci = added.lastOrNull()?.uci
+        lastMoveSan = added.lastOrNull()?.san
+        clearRejectionState()
+        return added
     }
 
     @Synchronized
@@ -293,23 +408,15 @@ class GameStateTracker {
             )
         }
 
-        var cur = startPos
-        var lastSan = ""
-        for (mv in chosen.moves) {
-            lastSan = cur.toSan(mv)
-            cur = cur.applyMove(mv)
-        }
-        position = cur
-        lastMoveUci = chosen.moves.last().uci()
-        lastMoveSan = lastSan
-        clearRejectionState()
+        val added = commitChosenMoves(startPos, chosen.moves)
         return ReconciliationResult(
             Outcome.ADVANCED,
             position,
             lastMoveUci,
             lastMoveSan,
             plyCount = chosen.moves.size,
-            wasFuzzy = usedFuzzy
+            wasFuzzy = usedFuzzy,
+            committedMoves = added
         )
     }
 
@@ -482,23 +589,15 @@ class GameStateTracker {
                 needsSecondConfirmation = true
             )
         }
-        var cur = startPos
-        var lastSan = ""
-        for (mv in chosen.moves) {
-            lastSan = cur.toSan(mv)
-            cur = cur.applyMove(mv)
-        }
-        position = cur
-        lastMoveUci = chosen.moves.last().uci()
-        lastMoveSan = lastSan
-        clearRejectionState()
+        val added = commitChosenMoves(startPos, chosen.moves)
         return ReconciliationResult(
             Outcome.ADVANCED,
             position,
             lastMoveUci,
             lastMoveSan,
             plyCount = chosen.moves.size,
-            wasFuzzy = usedFuzzy
+            wasFuzzy = usedFuzzy,
+            committedMoves = added
         )
     }
 
@@ -596,6 +695,8 @@ class GameStateTracker {
             }
             if (recovered != null && recovered.isValid()) {
                 position = recovered
+                startingFen = recovered.toFen()
+                history.clear()
                 lastMoveUci = lastMove
                 lastMoveSan = null
                 clearRejectionState()
