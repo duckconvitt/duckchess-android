@@ -27,14 +27,15 @@ object MoveQualityClassifier {
         if (eval == null) return null
         val sign = if (pos.whiteToMove) 1 else -1
         return if (eval.type == EvalType.MATE) {
-            val relMate = eval.value * sign
+            val clampedMate = eval.value.coerceIn(-1_000, 1_000)
+            val relMate = clampedMate * sign
             when {
                 relMate > 0 -> 100_000 - kotlin.math.min(9_000, kotlin.math.abs(relMate) * 100)
                 relMate < 0 -> -100_000 + kotlin.math.min(9_000, kotlin.math.abs(relMate) * 100)
                 else -> 0
             }
         } else {
-            eval.value * sign
+            eval.value.coerceIn(-100_000, 100_000) * sign
         }
     }
 

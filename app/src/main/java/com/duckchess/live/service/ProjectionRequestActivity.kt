@@ -3,10 +3,11 @@ package com.duckchess.live.service
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 
 /**
  * Translucent trampoline Activity that acquires a fresh MediaProjection token
@@ -17,6 +18,12 @@ class ProjectionRequestActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                window.setHideOverlayWindows(true)
+            } catch (_: SecurityException) {
+            }
+        }
         requestLaunched = savedInstanceState?.getBoolean(KEY_REQUEST_LAUNCHED, false) ?: false
         if (requestLaunched) {
             return
@@ -26,11 +33,8 @@ class ProjectionRequestActivity : Activity() {
             finish()
             return
         }
-        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-        } else {
-            mgr.createScreenCaptureIntent()
-        }
+        // Preserve Android 14+ single-app vs entire-screen user privacy choice
+        val captureIntent = mgr.createScreenCaptureIntent()
         requestLaunched = true
         @Suppress("DEPRECATION")
         startActivityForResult(captureIntent, REQ_CAPTURE)
@@ -45,16 +49,16 @@ class ProjectionRequestActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_CAPTURE && resultCode == RESULT_OK && data != null) {
+            if (!Settings.canDrawOverlays(this)) {
+                finish()
+                return
+            }
             val svc = Intent(this, LiveAnalyzerService::class.java).apply {
                 action = LiveAnalyzerService.ACTION_START_PROJECTION
                 putExtra(LiveAnalyzerService.EXTRA_RESULT_CODE, resultCode)
                 putExtra(LiveAnalyzerService.EXTRA_RESULT_DATA, data)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(svc)
-            } else {
-                startService(svc)
-            }
+            ContextCompat.startForegroundService(this, svc)
         }
         finish()
     }

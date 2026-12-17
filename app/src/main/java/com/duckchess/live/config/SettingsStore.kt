@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.duckchess.live.model.LiveSettings
 import com.duckchess.live.model.LiveStateRepository
+import com.duckchess.live.security.UrlSecurityValidator
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -22,6 +23,9 @@ class SettingsStore private constructor(context: Context) {
 
     private fun load(): LiveSettings {
         val rawElo = prefs.getInt(KEY_ELO, 3200).coerceIn(1320, 3200)
+        val rawStoredUrl = prefs.getString(KEY_IN_APP_URL, DEFAULT_IN_APP_URL)
+        val safeUrl = UrlSecurityValidator.sanitizeUserChessUrl(rawStoredUrl)?.persistedSafeUrl
+            ?: DEFAULT_IN_APP_URL
         return LiveSettings(
             elo = if (rawElo >= 3200) null else rawElo.coerceIn(1320, 3190),
             movetimeMs = prefs.getInt(KEY_MOVETIME_MS, 400).coerceIn(100, 30_000),
@@ -31,13 +35,15 @@ class SettingsStore private constructor(context: Context) {
             arrowOpacityPercent = prefs.getInt(KEY_ARROW_OPACITY, 88).coerceIn(20, 100),
             showOverlayArrows = prefs.getBoolean(KEY_SHOW_ARROWS, true),
             showOverlayEvalBar = prefs.getBoolean(KEY_SHOW_EVAL_BAR, true),
-            inAppChessUrl = prefs.getString(KEY_IN_APP_URL, DEFAULT_IN_APP_URL)
-                ?.takeIf { it.isNotBlank() } ?: DEFAULT_IN_APP_URL
+            inAppChessUrl = safeUrl
         )
     }
 
     fun update(transform: (LiveSettings) -> LiveSettings): LiveSettings {
-        val next = transform(settings)
+        val rawNext = transform(settings)
+        val safePersistedUrl = UrlSecurityValidator.sanitizeUserChessUrl(rawNext.inAppChessUrl)?.persistedSafeUrl
+            ?: DEFAULT_IN_APP_URL
+        val next = rawNext.copy(inAppChessUrl = safePersistedUrl)
         settings = next
         prefs.edit()
             .putInt(KEY_ELO, next.elo ?: 3200)
@@ -48,7 +54,7 @@ class SettingsStore private constructor(context: Context) {
             .putInt(KEY_ARROW_OPACITY, next.arrowOpacityPercent)
             .putBoolean(KEY_SHOW_ARROWS, next.showOverlayArrows)
             .putBoolean(KEY_SHOW_EVAL_BAR, next.showOverlayEvalBar)
-            .putString(KEY_IN_APP_URL, next.inAppChessUrl)
+            .putString(KEY_IN_APP_URL, safePersistedUrl)
             .apply()
         for (l in listeners) {
             l.onSettingsChanged(next)

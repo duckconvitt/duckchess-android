@@ -2,12 +2,18 @@ package com.duckchess.live.vision
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import androidx.core.util.AtomicFile
 import com.duckchess.live.chess.ChessPosition
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.nio.charset.StandardCharsets
 import java.util.Arrays
 import java.util.zip.GZIPInputStream
 import kotlin.math.abs
@@ -82,7 +88,16 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         activePrototypes.clear()
         calibratedWhiteL = Float.NaN
         calibratedBlackL = Float.NaN
-        themeBankFile?.delete()
+        themeBankFile?.let { file ->
+            try {
+                AtomicFile(file).delete()
+            } catch (_: Throwable) {
+                try {
+                    file.delete()
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 
     fun cropAndCanonicalize(bitmap: Bitmap, boardRect: Rect): IntArray {
@@ -863,7 +878,7 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             return Triple(boardFen, whiteBb, blackBb)
         }
 
-        val repaired = pos.board.copyOf()
+        val repaired = CharArray(64) { sq -> pos.pieceAt(sq) }
         var adjWhiteBb = whiteBb
         var adjBlackBb = blackBb
 
@@ -2048,22 +2063,73 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         return out
     }
 
+    private class BoundedInputStream(
+        private val delegate: InputStream,
+        private val maxBytes: Long
+    ) : InputStream() {
+        private var totalRead: Long = 0L
+
+        override fun read(): Int {
+            if (totalRead >= maxBytes) {
+                throw IOException("Stream exceeded byte limit ($maxBytes)")
+            }
+            val b = delegate.read()
+            if (b >= 0) totalRead++
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            val remaining = maxBytes - totalRead
+            if (remaining <= 0L) {
+                val next = delegate.read()
+                if (next == -1) return -1
+                throw IOException("Stream exceeded byte limit ($maxBytes)")
+            }
+            val toRead = min(len.toLong(), remaining).toInt()
+            val n = delegate.read(b, off, toRead)
+            if (n > 0) totalRead += n
+            return n
+        }
+
+        override fun skip(n: Long): Long {
+            if (n <= 0L) return 0L
+            val remaining = maxBytes - totalRead
+            if (remaining <= 0L) {
+                throw IOException("Stream exceeded byte limit ($maxBytes)")
+            }
+            val skipped = delegate.skip(min(n, remaining))
+            if (skipped > 0L) totalRead += skipped
+            return skipped
+        }
+
+        override fun close() {
+            delegate.close()
+        }
+    }
+
     private fun saveThemeBank() {
         val file = themeBankFile ?: return
+        var atomic: AtomicFile? = null
+        var fos: FileOutputStream? = null
         try {
             val root = JSONObject()
             val arr = JSONArray()
-            for (profile in themeBank) {
+            for (profile in themeBank.take(MAX_THEME_BANK)) {
                 val obj = JSONObject()
-                obj.put("orientation", profile.orientation)
-                if (!profile.whiteL.isNaN()) obj.put("whiteL", profile.whiteL.toDouble())
-                if (!profile.blackL.isNaN()) obj.put("blackL", profile.blackL.toDouble())
+                obj.put("orientation", if (profile.orientation == "black") "black" else "white")
+                if (profile.whiteL.isFinite()) obj.put("whiteL", profile.whiteL.toString().toDouble())
+                if (profile.blackL.isFinite()) obj.put("blackL", profile.blackL.toString().toDouble())
                 val pObj = JSONObject()
                 for ((ch, list) in profile.prototypes) {
+                    if (ch !in VALID_PROTO_CHARS) continue
                     val pArr = JSONArray()
-                    for (vec in list) {
+                    for (vec in list.take(MAX_PROTOS_PER_CLASS)) {
                         val vArr = JSONArray()
-                        for (f in vec) vArr.put(f.toDouble())
+                        for (f in vec) {
+                            val safeVal = if (f.isFinite()) f else 0f
+                            vArr.put(safeVal.toString().toDouble())
+                        }
                         pArr.put(vArr)
                     }
                     pObj.put(ch.toString(), pArr)
@@ -2072,20 +2138,60 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
                 arr.put(obj)
             }
             root.put("themes", arr)
+            val bytes = root.toString().toByteArray(StandardCharsets.UTF_8)
             file.parentFile?.mkdirs()
-            file.writeText(root.toString())
-        } catch (_: Exception) {
+            val af = AtomicFile(file)
+            atomic = af
+            fos = af.startWrite()
+            fos.write(bytes)
+            af.finishWrite(fos)
+            fos = null
+        } catch (_: Throwable) {
+            if (fos != null && atomic != null) {
+                try {
+                    atomic.failWrite(fos)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun deleteCorruptedThemeBankFile(file: File) {
+        try {
+            AtomicFile(file).delete()
+        } catch (_: Throwable) {
+            try {
+                file.delete()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     private fun loadThemeBank() {
         val file = themeBankFile ?: return
-        if (!file.exists()) return
+        val bakFile = File(file.parent, "${file.name}.bak")
+        if (!file.exists() && !bakFile.exists()) return
+        if (file.exists() && (!file.isFile || file.length() > MAX_THEME_BANK_FILE_BYTES)) {
+            deleteCorruptedThemeBankFile(file)
+            return
+        }
+        if (bakFile.exists() && (!bakFile.isFile || bakFile.length() > MAX_THEME_BANK_FILE_BYTES)) {
+            try {
+                bakFile.delete()
+            } catch (_: Throwable) {
+            }
+            if (!file.exists()) return
+        }
+
         try {
-            val root = JSONObject(file.readText())
+            val jsonText = AtomicFile(file).openRead().use { fis ->
+                BoundedInputStream(fis, MAX_THEME_BANK_FILE_BYTES).readBytes().toString(StandardCharsets.UTF_8)
+            }
+            val root = JSONObject(jsonText)
             val arr = root.optJSONArray("themes") ?: return
             themeBank.clear()
-            for (i in 0 until arr.length()) {
+            val themeLimit = min(arr.length(), MAX_THEME_BANK)
+            for (i in 0 until themeLimit) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val ori = if (obj.optString("orientation") == "black") "black" else "white"
                 val pObj = obj.optJSONObject("prototypes") ?: continue
@@ -2093,21 +2199,37 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
                 val keys = pObj.keys()
                 while (keys.hasNext()) {
                     val kStr = keys.next()
-                    if (kStr.isEmpty()) continue
+                    if (kStr.length != 1) continue
                     val ch = kStr[0]
+                    if (ch !in VALID_PROTO_CHARS) continue
                     val pArr = pObj.optJSONArray(kStr) ?: continue
-                    val list = ArrayList<FloatArray>()
-                    for (j in 0 until pArr.length()) {
+                    val vecLimit = min(pArr.length(), MAX_PROTOS_PER_CLASS)
+                    val list = ArrayList<FloatArray>(vecLimit)
+                    for (j in 0 until vecLimit) {
                         val vArr = pArr.optJSONArray(j) ?: continue
                         if (vArr.length() != 2 * SIG_AREA) continue
-                        val vec = FloatArray(2 * SIG_AREA) { idx -> vArr.optDouble(idx, 0.0).toFloat() }
-                        list.add(vec)
+                        val vec = FloatArray(2 * SIG_AREA)
+                        var validVec = true
+                        for (idx in 0 until 2 * SIG_AREA) {
+                            val d = vArr.optDouble(idx, Double.NaN)
+                            val f = d.toFloat()
+                            if (!d.isFinite() || !f.isFinite()) {
+                                validVec = false
+                                break
+                            }
+                            vec[idx] = f
+                        }
+                        if (validVec) {
+                            list.add(vec)
+                        }
                     }
                     if (list.isNotEmpty()) protos[ch] = list
                 }
                 if (protos.isNotEmpty()) {
-                    val wL = if (obj.has("whiteL")) obj.optDouble("whiteL", Double.NaN).toFloat() else Float.NaN
-                    val bL = if (obj.has("blackL")) obj.optDouble("blackL", Double.NaN).toFloat() else Float.NaN
+                    val rawWL = if (obj.has("whiteL")) obj.optDouble("whiteL", Double.NaN).toFloat() else Float.NaN
+                    val rawBL = if (obj.has("blackL")) obj.optDouble("blackL", Double.NaN).toFloat() else Float.NaN
+                    val wL = if (rawWL.isFinite()) rawWL else Float.NaN
+                    val bL = if (rawBL.isFinite()) rawBL else Float.NaN
                     themeBank.add(ThemeProfile(protos, ori, meanProtoVec(protos), wL, bL))
                 }
             }
@@ -2117,7 +2239,14 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
                 calibratedWhiteL = themeBank[0].whiteL
                 calibratedBlackL = themeBank[0].blackL
             }
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            themeBank.clear()
+            activePrototypes.clear()
+            calibratedWhiteL = Float.NaN
+            calibratedBlackL = Float.NaN
+            if (t is OutOfMemoryError || t is JSONException || t is IOException) {
+                deleteCorruptedThemeBankFile(file)
+            }
         }
     }
 
@@ -2125,41 +2254,52 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         val stream = javaClass.classLoader?.getResourceAsStream("duckchess_builtin_themes.bin.gz") ?: return emptyList()
         val list = ArrayList<ThemeProfile>(4)
         try {
-            DataInputStream(BufferedInputStream(GZIPInputStream(stream))).use { dis ->
-                val b0 = dis.readUnsignedByte().toChar()
-                val b1 = dis.readUnsignedByte().toChar()
-                val b2 = dis.readUnsignedByte().toChar()
-                val b3 = dis.readUnsignedByte().toChar()
-                if ("$b0$b1$b2$b3" != "DCBT") return emptyList()
-                val version = dis.readUnsignedShort()
-                if (version != 1) return emptyList()
-                val themeCount = dis.readUnsignedShort()
-                val vecLen = 2 * SIG_AREA
-                for (t in 0 until themeCount) {
-                    val ori = if (dis.readUnsignedByte() == 1) "black" else "white"
-                    val classCount = dis.readUnsignedByte()
-                    val protos = HashMap<Char, MutableList<FloatArray>>(classCount)
-                    for (cIdx in 0 until classCount) {
-                        val ch = dis.readUnsignedByte().toChar()
-                        val vecCount = dis.readUnsignedByte()
-                        val vecs = ArrayList<FloatArray>(vecCount)
-                        for (vIdx in 0 until vecCount) {
-                            val vec = FloatArray(vecLen)
-                            for (i in 0 until vecLen) {
-                                vec[i] = dis.readUnsignedShort() / 10000f
+            stream.use { rawStream ->
+                DataInputStream(
+                    BufferedInputStream(
+                        BoundedInputStream(GZIPInputStream(rawStream), MAX_BUILTIN_THEMES_BYTES)
+                    )
+                ).use { dis ->
+                    val b0 = dis.readUnsignedByte().toChar()
+                    val b1 = dis.readUnsignedByte().toChar()
+                    val b2 = dis.readUnsignedByte().toChar()
+                    val b3 = dis.readUnsignedByte().toChar()
+                    if ("$b0$b1$b2$b3" != "DCBT") return emptyList()
+                    val version = dis.readUnsignedShort()
+                    if (version != 1) return emptyList()
+                    val themeCount = dis.readUnsignedShort()
+                    if (themeCount !in 1..MAX_BUILTIN_THEMES_COUNT) return emptyList()
+                    val vecLen = 2 * SIG_AREA
+                    for (t in 0 until themeCount) {
+                        val ori = if (dis.readUnsignedByte() == 1) "black" else "white"
+                        val classCount = dis.readUnsignedByte()
+                        if (classCount !in 1..MAX_PROTO_CLASSES) return emptyList()
+                        val protos = HashMap<Char, MutableList<FloatArray>>(classCount)
+                        for (cIdx in 0 until classCount) {
+                            val ch = dis.readUnsignedByte().toChar()
+                            if (ch !in VALID_PROTO_CHARS) return emptyList()
+                            val vecCount = dis.readUnsignedByte()
+                            if (vecCount !in 1..MAX_PROTOS_PER_CLASS) return emptyList()
+                            val vecs = ArrayList<FloatArray>(vecCount)
+                            for (vIdx in 0 until vecCount) {
+                                val vec = FloatArray(vecLen)
+                                for (i in 0 until vecLen) {
+                                    vec[i] = (dis.readUnsignedShort() / 10000f).coerceIn(0f, 1f)
+                                }
+                                vecs.add(vec)
                             }
-                            vecs.add(vec)
+                            if (vecs.isNotEmpty()) {
+                                protos[ch] = vecs
+                            }
                         }
-                        if (vecs.isNotEmpty()) {
-                            protos[ch] = vecs
+                        if (protos.isNotEmpty()) {
+                            list.add(ThemeProfile(protos, ori, meanProtoVec(protos)))
                         }
-                    }
-                    if (protos.isNotEmpty()) {
-                        list.add(ThemeProfile(protos, ori, meanProtoVec(protos)))
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            return emptyList()
         }
         return list
     }
@@ -2184,6 +2324,12 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         const val INNER_SIG = SIG - 2 * SHIFT_PAD // 30
         const val INNER_DIM = 2 * INNER_SIG * INNER_SIG // 1800
         const val MAX_THEME_BANK = 12
+        private const val VALID_PROTO_CHARS = ".PNBRQKpnbrqk"
+        private const val MAX_PROTO_CLASSES = 13
+        private const val MAX_PROTOS_PER_CLASS = 4
+        private const val MAX_BUILTIN_THEMES_COUNT = 32
+        private const val MAX_THEME_BANK_FILE_BYTES = 4L * 1024L * 1024L
+        private const val MAX_BUILTIN_THEMES_BYTES = 8L * 1024L * 1024L
         private const val WOOD_GRAIN_DEADZONE = 0.012f
 
         private val GAUSS_KERNEL = floatArrayOf(0.0545f, 0.2442f, 0.4026f, 0.2442f, 0.0545f)

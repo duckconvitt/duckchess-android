@@ -8,15 +8,16 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -27,6 +28,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -37,10 +39,19 @@ import com.duckchess.live.config.SettingsStore
 import com.duckchess.live.model.LiveStateListener
 import com.duckchess.live.model.LiveStateRepository
 import com.duckchess.live.model.LiveStatusSnapshot
+import com.duckchess.live.security.UrlSecurityValidator
+import com.duckchess.live.security.WebSessionCleaner
 import com.duckchess.live.service.LiveAnalyzerService
 import org.json.JSONObject
-import java.net.HttpURLConnection
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.Socket
 import java.net.URL
+import java.security.KeyStore
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * Single-screen Live-Only Control Center for Android.
@@ -73,8 +84,27 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
         }
 
         setContentView(buildContentView())
+        applyWindowOverlayProtection(window)
         LiveStateRepository.addListener(this)
         checkForGitHubUpdateOnce(currentAppVersionName())
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if ((ev.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED) != 0) {
+            return false
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun applyWindowOverlayProtection(targetWindow: Window?) {
+        if (targetWindow == null) return
+        targetWindow.decorView.filterTouchesWhenObscured = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                targetWindow.setHideOverlayWindows(true)
+            } catch (_: SecurityException) {
+            }
+        }
     }
 
     private fun currentAppVersionName(): String {
@@ -123,10 +153,12 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
     private fun buildContentView(): View {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0F120D"))
+            filterTouchesWhenObscured = true
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(22))
+            filterTouchesWhenObscured = true
         }
         scroll.addView(root)
 
@@ -202,6 +234,7 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             textSize = 13.5f
             setTypeface(null, Typeface.BOLD)
             background = solidBg("#D9FF61", 10)
+            filterTouchesWhenObscured = true
             setOnClickListener {
                 InAppChessActivity.launch(this@LiveMainActivity)
             }
@@ -225,6 +258,7 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             setTextColor(Color.parseColor("#E8EBE2"))
             setTypeface(null, Typeface.BOLD)
             background = cardBg("#222B1B", "#5E7429", 10)
+            filterTouchesWhenObscured = true
             setOnClickListener { onPrimaryActionClicked() }
         }
         syncBtn = Button(this).apply {
@@ -387,11 +421,8 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             return
         }
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-        } else {
-            mgr.createScreenCaptureIntent()
-        }
+        // Preserve Android 14+ single-app vs entire-screen user privacy choice
+        val captureIntent = mgr.createScreenCaptureIntent()
         @Suppress("DEPRECATION")
         startActivityForResult(captureIntent, REQ_MEDIA_PROJECTION)
     }
@@ -400,6 +431,7 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_MEDIA_PROJECTION && resultCode == RESULT_OK && data != null) {
+            if (!Settings.canDrawOverlays(this)) return
             val svc = Intent(this, LiveAnalyzerService::class.java).apply {
                 action = LiveAnalyzerService.ACTION_START_PROJECTION
                 putExtra(LiveAnalyzerService.EXTRA_RESULT_CODE, resultCode)
@@ -470,6 +502,8 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             text = "Xoá bộ nhớ bộ cờ đã học ($count/12)"
             setTextColor(Color.parseColor("#FF7A70"))
             background = cardBg("#231A1A", "#523232", 8)
+            isAllCaps = false
+            filterTouchesWhenObscured = true
             setOnClickListener {
                 SettingsStore.clearLearnedThemesOnDisk(this@LiveMainActivity)
                 text = "Đã xoá bộ nhớ giao diện (0/12)"
@@ -479,9 +513,43 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
         ).apply { topMargin = dp(10) })
 
-        AlertDialog.Builder(this)
+        val clearWebSessionBtn = Button(this).apply {
+            text = "🔒 Xoá phiên đăng nhập Web Cờ"
+            setTextColor(Color.parseColor("#FFD29D"))
+            background = cardBg("#231E16", "#5A4628", 8)
+            isAllCaps = false
+            filterTouchesWhenObscured = true
+            setOnClickListener {
+                isEnabled = false
+                WebSessionCleaner.clearAllWebSessionData(
+                    context = this@LiveMainActivity,
+                    settingsStore = settingsStore,
+                    activeWebView = null
+                ) {
+                    if (!isFinishing && !isDestroyed) {
+                        isEnabled = true
+                        Toast.makeText(
+                            this@LiveMainActivity,
+                            "Đã xoá sạch phiên đăng nhập & cookie Web",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }
+        box.addView(clearWebSessionBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
+        ).apply { topMargin = dp(8) })
+
+        val dialogScroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#171B14"))
+            filterTouchesWhenObscured = true
+            addView(box)
+        }
+
+        val dialog = AlertDialog.Builder(this)
             .setTitle("⚙ Cài đặt phân tích & hiển thị")
-            .setView(box)
+            .setView(dialogScroll)
             .setPositiveButton("Lưu") { _, _ ->
                 settingsStore.update {
                     it.copy(
@@ -494,7 +562,9 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
                 }
             }
             .setNegativeButton("Đóng", null)
-            .show()
+            .create()
+        dialog.show()
+        applyWindowOverlayProtection(dialog.window)
     }
 
     override fun onStateChanged(snapshot: LiveStatusSnapshot) {
@@ -568,10 +638,48 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
         }
     }
 
+    private fun hasUserInstalledCaCertificates(): Boolean {
+        return try {
+            val ks = KeyStore.getInstance("AndroidCAStore")
+            ks.load(null, null)
+            val aliases = ks.aliases()
+            while (aliases.hasMoreElements()) {
+                val alias = aliases.nextElement() ?: continue
+                if (alias.startsWith("user:", ignoreCase = true)) {
+                    return true
+                }
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun bindUpdateBanner(info: ReleaseUpdateInfo) {
         if (!this::updateBanner.isInitialized) return
         updateBannerText.text = "🔔 Đã có bản mới v${info.cleanVersion} · Bấm tải cập nhật"
         updateBanner.setOnClickListener {
+            if (hasUserInstalledCaCertificates()) {
+                val warnDialog = AlertDialog.Builder(this)
+                    .setTitle("⚠ Cảnh báo chứng chỉ Proxy / User CA")
+                    .setMessage(
+                        "Thiết bị đang cài đặt Chứng chỉ CA tự tạo (Proxy / VPN giải mã HTTPS). " +
+                            "Trình duyệt ngoài có thể bị can thiệp file tải về.\n\n" +
+                            "Khuyến nghị tắt Proxy/CA lạ trước khi tải và chỉ cài đè bản cập nhật khớp chữ ký gói com.duckchess.live."
+                    )
+                    .setNegativeButton("Huỷ", null)
+                    .setPositiveButton("Mở trang GitHub Release") { _, _ ->
+                        try {
+                            val releasePageUrl = "https://github.com/duckconvitt/duckchess-android/releases/tag/v${info.cleanVersion}"
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(releasePageUrl)))
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    .create()
+                warnDialog.show()
+                applyWindowOverlayProtection(warnDialog.window)
+                return@setOnClickListener
+            }
             try {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)))
             } catch (_: Throwable) {
@@ -590,51 +698,71 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             updateCheckStarted = true
         }
         Thread({
-            var conn: HttpURLConnection? = null
+            var conn: HttpsURLConnection? = null
             try {
-                val url = URL(GITHUB_LATEST_RELEASE_API)
-                conn = (url.openConnection() as HttpURLConnection).apply {
+                conn = (URL(GITHUB_LATEST_RELEASE_API).openConnection() as HttpsURLConnection).apply {
+                    instanceFollowRedirects = false
+                    hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                        val baseFactory = sslSocketFactory
+                            ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                        sslSocketFactory = Tls12OnlySocketFactory(baseFactory)
+                    }
                     requestMethod = "GET"
                     connectTimeout = 4000
                     readTimeout = 4000
+                    useCaches = false
                     setRequestProperty("Accept", "application/vnd.github+json")
                     setRequestProperty("User-Agent", "duckchess-android/$localVer")
                 }
-                if (conn.responseCode == HttpURLConnection.HTTP_OK) {
-                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    val json = JSONObject(body)
-                    val tagName = json.optString("tag_name", "").trim()
-                    val htmlUrl = json.optString("html_url", "").trim()
-                    var apkUrl = ""
-                    val assets = json.optJSONArray("assets")
-                    if (assets != null) {
-                        for (i in 0 until assets.length()) {
-                            val asset = assets.optJSONObject(i) ?: continue
-                            val name = asset.optString("name", "")
-                            val dl = asset.optString("browser_download_url", "").trim()
-                            if (dl.isNotEmpty() &&
-                                (name.endsWith(".apk", ignoreCase = true) || dl.endsWith(".apk", ignoreCase = true))
-                            ) {
-                                apkUrl = dl
-                                break
+                if (conn.responseCode == HttpsURLConnection.HTTP_OK &&
+                    conn.contentLengthLong <= MAX_UPDATE_JSON_BYTES
+                ) {
+                    val body = conn.inputStream.use { readBoundedUtf8Body(it, MAX_UPDATE_JSON_BYTES) }
+                    if (body != null) {
+                        val json = JSONObject(body)
+                        val tagName = json.optString("tag_name", "").trim()
+                        val rawHtmlUrl = json.optString("html_url", "").trim()
+                        var validatedApkUrl: String? = null
+                        val assets = json.optJSONArray("assets")
+                        if (assets != null) {
+                            val maxAssets = minOf(assets.length(), 32)
+                            for (i in 0 until maxAssets) {
+                                val asset = assets.optJSONObject(i) ?: continue
+                                val name = asset.optString("name", "")
+                                val dl = asset.optString("browser_download_url", "").trim()
+                                if (dl.isNotEmpty() &&
+                                    (name.endsWith(".apk", ignoreCase = true) || dl.endsWith(".apk", ignoreCase = true))
+                                ) {
+                                    val candidate = UrlSecurityValidator.validateTrustedGitHubReleaseUrl(
+                                        dl,
+                                        requireApkAsset = true
+                                    )
+                                    if (candidate != null) {
+                                        validatedApkUrl = candidate
+                                        break
+                                    }
+                                }
                             }
                         }
-                    }
-                    val targetUrl = apkUrl.ifEmpty { htmlUrl }
-                    val isTrustedGitHubUrl = targetUrl.startsWith("https://github.com/duckconvitt/duckchess-android/") ||
-                        targetUrl.startsWith("https://objects.githubusercontent.com/")
-                    if (tagName.isNotEmpty() &&
-                        isTrustedGitHubUrl &&
-                        isRemoteVersionNewer(tagName, localVer)
-                    ) {
-                        val cleanVer = extractCleanVersion(tagName).ifEmpty {
-                            tagName.removePrefix("v").removePrefix("V")
-                        }
-                        val info = ReleaseUpdateInfo(cleanVer, targetUrl)
-                        cachedUpdateInfo = info
-                        runOnUiThread {
-                            if (!isFinishing && !isDestroyed) {
-                                bindUpdateBanner(info)
+                        val validatedHtmlUrl = UrlSecurityValidator.validateTrustedGitHubReleaseUrl(
+                            rawHtmlUrl,
+                            requireApkAsset = false
+                        )
+                        val targetUrl = validatedApkUrl ?: validatedHtmlUrl
+                        if (tagName.isNotEmpty() &&
+                            targetUrl != null &&
+                            isRemoteVersionNewer(tagName, localVer)
+                        ) {
+                            val cleanVer = extractCleanVersion(tagName).ifEmpty {
+                                tagName.removePrefix("v").removePrefix("V")
+                            }
+                            val info = ReleaseUpdateInfo(cleanVer, targetUrl)
+                            cachedUpdateInfo = info
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    bindUpdateBanner(info)
+                                }
                             }
                         }
                     }
@@ -652,6 +780,52 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
         }
     }
 
+    private class Tls12OnlySocketFactory(
+        private val delegate: SSLSocketFactory
+    ) : SSLSocketFactory() {
+        override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+
+        override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+        override fun createSocket(): Socket = harden(delegate.createSocket())
+
+        override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket =
+            harden(delegate.createSocket(s, host, port, autoClose))
+
+        override fun createSocket(host: String?, port: Int): Socket =
+            harden(delegate.createSocket(host, port))
+
+        override fun createSocket(
+            host: String?,
+            port: Int,
+            localHost: InetAddress?,
+            localPort: Int
+        ): Socket = harden(delegate.createSocket(host, port, localHost, localPort))
+
+        override fun createSocket(host: InetAddress?, port: Int): Socket =
+            harden(delegate.createSocket(host, port))
+
+        override fun createSocket(
+            address: InetAddress?,
+            port: Int,
+            localAddress: InetAddress?,
+            localPort: Int
+        ): Socket = harden(delegate.createSocket(address, port, localAddress, localPort))
+
+        private fun harden(socket: Socket): Socket {
+            if (socket is SSLSocket) {
+                val supported = socket.supportedProtocols ?: emptyArray()
+                val modern = supported.filter { it == "TLSv1.3" || it == "TLSv1.2" }
+                socket.enabledProtocols = if (modern.isNotEmpty()) {
+                    modern.toTypedArray()
+                } else {
+                    arrayOf("TLSv1.2")
+                }
+            }
+            return socket
+        }
+    }
+
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
@@ -662,8 +836,25 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
 
     companion object {
         private const val REQ_MEDIA_PROJECTION = 4101
+        private const val MAX_UPDATE_JSON_BYTES = 256 * 1024
         private const val GITHUB_LATEST_RELEASE_API =
             "https://api.github.com/repos/duckconvitt/duckchess-android/releases/latest"
+
+        private fun readBoundedUtf8Body(stream: InputStream, maxBytes: Int): String? {
+            val out = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) {
+                    return null
+                }
+                out.write(buffer, 0, read)
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
 
         @Volatile
         private var updateCheckStarted = false

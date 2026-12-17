@@ -14,7 +14,12 @@ captures/
 keystore.properties
 *.keystore
 *.jks
+*.p12
+*.pfx
+*.pem
+*.pk8
 .env
+.env.*
 
 # Compiled packages
 *.apk

@@ -4,9 +4,12 @@ plugins {
 }
 
 def keystoreProps = new Properties()
-def keystorePropsFile = rootProject.file("keystore.properties")
-if (keystorePropsFile.exists()) {
-    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+def userHomeSigningFile = new File(System.getProperty("user.home"), ".android/duckchess-signing.properties")
+def localKeystorePropsFile = rootProject.file("keystore.properties")
+if (userHomeSigningFile.exists()) {
+    userHomeSigningFile.withInputStream { keystoreProps.load(it) }
+} else if (localKeystorePropsFile.exists()) {
+    localKeystorePropsFile.withInputStream { keystoreProps.load(it) }
 }
 
 def resolvedStorePath = System.getenv("DUCKCHESS_KEYSTORE_PATH") ?: keystoreProps.getProperty("storeFile")
@@ -21,8 +24,8 @@ android {
         applicationId "com.duckchess.live"
         minSdk 24
         targetSdk 34
-        versionCode 23
-        versionName "2.3"
+        versionCode 24
+        versionName "2.4"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -33,7 +36,7 @@ android {
                 storePassword(System.getenv("DUCKCHESS_KEYSTORE_PASSWORD") ?: keystoreProps.getProperty("storePassword", ""))
                 keyAlias(System.getenv("DUCKCHESS_KEY_ALIAS") ?: keystoreProps.getProperty("keyAlias", ""))
                 keyPassword(System.getenv("DUCKCHESS_KEY_PASSWORD") ?: keystoreProps.getProperty("keyPassword", ""))
-                enableV1Signing true
+                enableV1Signing false
                 enableV2Signing true
                 enableV3Signing true
             }
@@ -42,9 +45,13 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
+            if (hasReleaseKeystore) {
+                signingConfig signingConfigs.release
+            }
         }
         debug {
             applicationIdSuffix ".debug"
@@ -68,5 +75,6 @@ android {
 dependencies {
     implementation 'androidx.core:core-ktx:1.15.0'
     implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.browser:browser:1.8.0'
     testImplementation 'junit:junit:4.13.2'
 }

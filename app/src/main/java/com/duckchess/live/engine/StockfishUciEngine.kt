@@ -1,6 +1,7 @@
 package com.duckchess.live.engine
 
 import android.content.Context
+import android.os.Build
 import com.duckchess.live.chess.ChessPosition
 import com.duckchess.live.model.AnalysisSnapshot
 import com.duckchess.live.model.EngineLine
@@ -12,8 +13,14 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.nio.charset.StandardCharsets
 import java.util.LinkedHashMap
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
@@ -31,9 +38,20 @@ class StockfishUciEngine(private val context: Context) {
         val elo: Int?
     )
 
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "duckchess-stockfish").apply { isDaemon = true }
+    private val executor = ThreadPoolExecutor(
+        1,
+        1,
+        0L,
+        TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue(8),
+        { r -> Thread(r, "duckchess-stockfish").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardOldestPolicy()
+    )
+
+    private val watchdog = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "duckchess-stockfish-watchdog").apply { isDaemon = true }
     }
+
     private val wasmEngine by lazy { WebViewStockfishEngine(context) }
     private val fallback = FallbackTacticalEngine()
     private val generation = AtomicLong(0L)
@@ -45,16 +63,24 @@ class StockfishUciEngine(private val context: Context) {
         }
     }
 
+    private val processLock = Any()
+    private val writeLock = Any()
+
+    @Volatile
     private var process: Process? = null
+
+    @Volatile
     private var reader: BufferedReader? = null
+
+    @Volatile
     private var writer: BufferedWriter? = null
+
     private var nativeFailed = false
     private var configuredElo: Int? = Int.MIN_VALUE
     private var configuredWasmSkill: Int = -1
     private var pendingNativeBestMoves: Int = 0
     private var pendingWasmBestMoves: Int = 0
     private var consecutiveWasmTimeouts: Int = 0
-    private val writeLock = Any()
 
     @Volatile
     private var nativeSearchActive = false
@@ -97,12 +123,15 @@ class StockfishUciEngine(private val context: Context) {
     ) {
         val reqGen = generation.incrementAndGet()
         requestActiveSearchStop()
-        executor.execute {
-            if (reqGen != generation.get()) return@execute
-            val result = analyzeSync(pos, movetimeMs, multipv, elo, reqGen)
-            if (reqGen == generation.get()) {
-                onResult(result)
+        try {
+            executor.execute {
+                if (reqGen != generation.get()) return@execute
+                val result = analyzeSync(pos, movetimeMs, multipv, elo, reqGen)
+                if (reqGen == generation.get()) {
+                    onResult(result)
+                }
             }
+        } catch (_: RejectedExecutionException) {
         }
     }
 
@@ -113,8 +142,9 @@ class StockfishUciEngine(private val context: Context) {
         elo: Int?,
         reqGen: Long = generation.get()
     ): AnalysisSnapshot {
-        val requestedPv = multipv.coerceAtLeast(1)
-        val cacheKey = AnalysisCacheKey(pos.toFen(), movetimeMs, requestedPv, elo)
+        val requestedPv = multipv.coerceIn(1, MAX_MULTIPV)
+        val clampedCacheMovetime = movetimeMs.coerceIn(50, 30_000)
+        val cacheKey = AnalysisCacheKey(pos.toFen(), clampedCacheMovetime, requestedPv, elo)
         getCachedAnalysis(cacheKey)?.let { return it }
 
         if (!nativeFailed && ensureStarted()) {
@@ -141,7 +171,7 @@ class StockfishUciEngine(private val context: Context) {
                 return result
             } catch (e: Exception) {
                 consecutiveWasmTimeouts++
-                val fatalError = !wasmEngine.isReady || e.message?.startsWith("__error__:") == true
+                val fatalError = !wasmEngine.isReady || e is WasmEngineFatalException
                 if (fatalError || consecutiveWasmTimeouts >= 2) {
                     consecutiveWasmTimeouts = 0
                     configuredWasmSkill = -1
@@ -150,13 +180,16 @@ class StockfishUciEngine(private val context: Context) {
                 }
             }
         }
-        return fallback.analyze(pos, movetimeMs, requestedPv)
+        return fallback.analyze(pos, clampedCacheMovetime, requestedPv)
     }
 
     private fun ensureStarted(): Boolean {
-        val existing = process
+        val existing = synchronized(processLock) { process }
         if (existing != null) {
-            if (existing.isAlive && writer != null && reader != null) {
+            val ready = synchronized(processLock) {
+                existing.isAlive && writer != null && reader != null
+            }
+            if (ready) {
                 return true
             }
             destroyProcess()
@@ -171,21 +204,25 @@ class StockfishUciEngine(private val context: Context) {
             val pb = ProcessBuilder(bin.absolutePath)
             pb.redirectErrorStream(true)
             val proc = pb.start()
-            val r = BufferedReader(InputStreamReader(proc.inputStream))
-            val w = BufferedWriter(OutputStreamWriter(proc.outputStream))
-            process = proc
-            reader = r
-            writer = w
-            pendingNativeBestMoves = 0
+            val r = BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8))
+            val w = BufferedWriter(OutputStreamWriter(proc.outputStream, StandardCharsets.UTF_8))
+            synchronized(processLock) {
+                process = proc
+                reader = r
+                writer = w
+                pendingNativeBestMoves = 0
+            }
 
             sendCommand("uci")
             var gotUciOk = false
-            val deadline = System.currentTimeMillis() + 1800L
-            while (System.currentTimeMillis() < deadline) {
-                val line = r.readLine() ?: break
-                if (line.trim() == "uciok") {
-                    gotUciOk = true
-                    break
+            val uciDeadline = System.currentTimeMillis() + 1800L
+            withNativeWatchdog(proc, uciDeadline) {
+                while (System.currentTimeMillis() < uciDeadline) {
+                    val line = readBoundedNativeLine(r, uciDeadline) ?: break
+                    if (line.trim() == "uciok") {
+                        gotUciOk = true
+                        break
+                    }
                 }
             }
             if (!gotUciOk) {
@@ -194,7 +231,7 @@ class StockfishUciEngine(private val context: Context) {
             }
             sendCommand("setoption name Threads value 2")
             sendCommand("setoption name Hash value 32")
-            if (!awaitNativeReady(r, 1500L)) {
+            if (!awaitNativeReady(proc, r, 1500L)) {
                 destroyProcess()
                 return false
             }
@@ -203,6 +240,66 @@ class StockfishUciEngine(private val context: Context) {
         } catch (_: Exception) {
             destroyProcess()
             false
+        }
+    }
+
+    private inline fun <T> withNativeWatchdog(proc: Process, deadlineMs: Long, block: () -> T): T {
+        val guard = armNativeWatchdog(proc, deadlineMs)
+        return try {
+            block()
+        } finally {
+            guard?.cancel(false)
+        }
+    }
+
+    private fun armNativeWatchdog(expectedProc: Process, deadlineMs: Long): ScheduledFuture<*>? {
+        val delayMs = (deadlineMs - System.currentTimeMillis() + 50L).coerceAtLeast(1L)
+        return try {
+            watchdog.schedule({
+                val cur = synchronized(processLock) { process }
+                if (cur === expectedProc) {
+                    destroyProcess()
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: RejectedExecutionException) {
+            null
+        }
+    }
+
+    private fun readBoundedNativeLine(r: BufferedReader, deadlineMs: Long): String? {
+        if (System.currentTimeMillis() >= deadlineMs) {
+            throw IOException("Native Stockfish read deadline exceeded")
+        }
+        val sb = StringBuilder(128)
+        var sawAnyChar = false
+        var overflowed = false
+        var discarded = 0
+        while (true) {
+            val ch = r.read()
+            if (ch == -1) {
+                if (!sawAnyChar) return null
+                return if (overflowed) "" else sb.toString()
+            }
+            sawAnyChar = true
+            if (ch == '\n'.code) {
+                return if (overflowed) "" else sb.toString()
+            }
+            if (ch == '\r'.code) {
+                continue
+            }
+            if (!overflowed) {
+                if (sb.length < MAX_UCI_LINE_LEN) {
+                    sb.append(ch.toChar())
+                } else {
+                    overflowed = true
+                    sb.setLength(0)
+                }
+            } else {
+                discarded++
+                if ((discarded and 0xFF) == 0 && System.currentTimeMillis() >= deadlineMs) {
+                    throw IOException("Native Stockfish oversized line deadline exceeded")
+                }
+            }
         }
     }
 
@@ -224,14 +321,22 @@ class StockfishUciEngine(private val context: Context) {
             return AnalysisSnapshot(pos.toFen(), null, null, eval, 0, emptyList())
         }
 
-        val r = reader ?: throw IOException("Native Stockfish reader unavailable")
+        val (proc, r) = synchronized(processLock) {
+            val p = process ?: throw IOException("Native Stockfish process unavailable")
+            val rd = reader ?: throw IOException("Native Stockfish reader unavailable")
+            p to rd
+        }
+
         if (pendingNativeBestMoves > 0) {
             sendCommand("stop")
             val drainDeadline = System.currentTimeMillis() + 1500L
-            while (pendingNativeBestMoves > 0 && System.currentTimeMillis() < drainDeadline) {
-                val line = r.readLine() ?: throw IOException("Native Stockfish stream closed during drain")
-                if (line.startsWith("bestmove ")) {
-                    pendingNativeBestMoves = (pendingNativeBestMoves - 1).coerceAtLeast(0)
+            withNativeWatchdog(proc, drainDeadline) {
+                while (pendingNativeBestMoves > 0 && System.currentTimeMillis() < drainDeadline) {
+                    val line = readBoundedNativeLine(r, drainDeadline)
+                        ?: throw IOException("Native Stockfish stream closed during drain")
+                    if (line.startsWith("bestmove ")) {
+                        pendingNativeBestMoves = (pendingNativeBestMoves - 1).coerceAtLeast(0)
+                    }
                 }
             }
             if (pendingNativeBestMoves > 0) {
@@ -239,7 +344,7 @@ class StockfishUciEngine(private val context: Context) {
             }
         }
 
-        if (!awaitNativeReady(r, 1500L)) {
+        if (!awaitNativeReady(proc, r, 1500L)) {
             throw IOException("Native Stockfish failed isready sync")
         }
 
@@ -255,43 +360,46 @@ class StockfishUciEngine(private val context: Context) {
         }
 
         val searchPv = if (multipv >= 1 && legalCount >= 2) {
-            max(2, multipv).coerceIn(1, min(6, legalCount))
+            max(2, multipv).coerceIn(1, min(MAX_MULTIPV, legalCount))
         } else {
-            multipv.coerceIn(1, min(6, legalCount))
+            multipv.coerceIn(1, min(MAX_MULTIPV, legalCount))
         }
         sendCommand("setoption name MultiPV value $searchPv")
         sendCommand("position fen ${pos.toFen()}")
+        val clampedMovetime = movetimeMs.coerceIn(50, 30_000)
         nativeSearchActive = true
         var sentStop = false
         try {
             pendingNativeBestMoves++
-            sendCommand("go movetime ${movetimeMs.coerceIn(50, 30_000)}")
+            sendCommand("go movetime $clampedMovetime")
 
             val pvMap = HashMap<Int, EngineLine>()
             val turnSign = if (pos.whiteToMove) 1 else -1
             var bestMove: String? = null
             var gotBestMove = false
-            val timeoutAt = System.currentTimeMillis() + movetimeMs + 2500L
+            val timeoutAt = System.currentTimeMillis() + clampedMovetime + 2500L
 
-            while (System.currentTimeMillis() < timeoutAt) {
-                if (!sentStop && reqGen != generation.get()) {
-                    sendCommand("stop")
-                    sentStop = true
-                }
-                val line = r.readLine() ?: break
-                if (line.startsWith("info ") && line.contains(" pv ")) {
-                    val parsed = parseInfoLine(pos, line, turnSign)
-                    if (parsed != null) {
-                        pvMap[parsed.rank] = parsed
+            withNativeWatchdog(proc, timeoutAt) {
+                while (System.currentTimeMillis() < timeoutAt) {
+                    if (!sentStop && reqGen != generation.get()) {
+                        sendCommand("stop")
+                        sentStop = true
                     }
-                } else if (line.startsWith("bestmove ")) {
-                    pendingNativeBestMoves = (pendingNativeBestMoves - 1).coerceAtLeast(0)
-                    gotBestMove = true
-                    val parts = line.split(Regex("\\s+"))
-                    if (parts.size >= 2 && parts[1] != "(none)") {
-                        bestMove = parts[1]
+                    val line = readBoundedNativeLine(r, timeoutAt) ?: break
+                    if (line.startsWith("info ") && line.contains(" pv ")) {
+                        val parsed = parseInfoLine(pos, line, turnSign)
+                        if (parsed != null) {
+                            pvMap[parsed.rank] = parsed
+                        }
+                    } else if (line.startsWith("bestmove ")) {
+                        pendingNativeBestMoves = (pendingNativeBestMoves - 1).coerceAtLeast(0)
+                        gotBestMove = true
+                        val parts = line.split(Regex("\\s+"))
+                        if (parts.size >= 2 && parts[1] != "(none)") {
+                            bestMove = pos.parseUciMove(parts[1])?.uci()
+                        }
+                        break
                     }
-                    break
                 }
             }
 
@@ -309,29 +417,41 @@ class StockfishUciEngine(private val context: Context) {
         }
     }
 
-    private fun awaitNativeReady(r: BufferedReader, timeoutMs: Long): Boolean {
+    private fun awaitNativeReady(proc: Process, r: BufferedReader, timeoutMs: Long): Boolean {
         sendCommand("isready")
         val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            val line = r.readLine() ?: return false
-            if (line.startsWith("bestmove ")) {
-                pendingNativeBestMoves = (pendingNativeBestMoves - 1).coerceAtLeast(0)
+        return withNativeWatchdog(proc, deadline) {
+            var ok = false
+            while (System.currentTimeMillis() < deadline) {
+                val line = readBoundedNativeLine(r, deadline) ?: break
+                if (line.startsWith("bestmove ")) {
+                    pendingNativeBestMoves = (pendingNativeBestMoves - 1).coerceAtLeast(0)
+                }
+                if (line.trim() == "readyok") {
+                    ok = true
+                    break
+                }
             }
-            if (line.trim() == "readyok") return true
+            ok
         }
-        return false
     }
 
     private fun awaitWasmReady(timeoutMs: Long): Boolean {
         wasmEngine.sendCommand("isready")
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            val line = wasmEngine.pollLine(100L) ?: continue
-            if (line.startsWith("__error__:")) return false
-            if (line.startsWith("bestmove ")) {
-                pendingWasmBestMoves = (pendingWasmBestMoves - 1).coerceAtLeast(0)
+            when (val ev = wasmEngine.pollEvent(100L)) {
+                null -> continue
+                is WebViewStockfishEngine.EngineEvent.Error -> return false
+                WebViewStockfishEngine.EngineEvent.Booted -> continue
+                is WebViewStockfishEngine.EngineEvent.UciLine -> {
+                    val line = ev.text
+                    if (line.startsWith("bestmove ")) {
+                        pendingWasmBestMoves = (pendingWasmBestMoves - 1).coerceAtLeast(0)
+                    }
+                    if (line.trim() == "readyok") return true
+                }
             }
-            if (line.trim() == "readyok") return true
         }
         return false
     }
@@ -359,12 +479,15 @@ class StockfishUciEngine(private val context: Context) {
             wasmEngine.sendCommand("stop")
             val drainDeadline = System.currentTimeMillis() + 1800L
             while (pendingWasmBestMoves > 0 && System.currentTimeMillis() < drainDeadline) {
-                val line = wasmEngine.pollLine(80L) ?: continue
-                if (line.startsWith("__error__:")) {
-                    throw IOException(line)
-                }
-                if (line.startsWith("bestmove ")) {
-                    pendingWasmBestMoves = (pendingWasmBestMoves - 1).coerceAtLeast(0)
+                when (val ev = wasmEngine.pollEvent(80L)) {
+                    null -> continue
+                    is WebViewStockfishEngine.EngineEvent.Error -> throw WasmEngineFatalException(ev.reason)
+                    WebViewStockfishEngine.EngineEvent.Booted -> continue
+                    is WebViewStockfishEngine.EngineEvent.UciLine -> {
+                        if (ev.text.startsWith("bestmove ")) {
+                            pendingWasmBestMoves = (pendingWasmBestMoves - 1).coerceAtLeast(0)
+                        }
+                    }
                 }
             }
             if (pendingWasmBestMoves > 0) {
@@ -373,10 +496,10 @@ class StockfishUciEngine(private val context: Context) {
         }
 
         if (!awaitWasmReady(2200L)) {
-            throw IOException("WASM Stockfish failed isready sync")
+            throw WasmEngineFatalException("WASM Stockfish failed isready sync")
         }
         if (pendingWasmBestMoves == 0) {
-            wasmEngine.clearPendingLines()
+            wasmEngine.clearPendingEvents()
         }
 
         // stockfish.wasm supports Skill Level (0..20), NOT UCI_LimitStrength / UCI_Elo
@@ -391,46 +514,51 @@ class StockfishUciEngine(private val context: Context) {
         }
 
         val searchPv = if (multipv >= 1 && legalCount >= 2) {
-            max(2, multipv).coerceIn(1, min(6, legalCount))
+            max(2, multipv).coerceIn(1, min(MAX_MULTIPV, legalCount))
         } else {
-            multipv.coerceIn(1, min(6, legalCount))
+            multipv.coerceIn(1, min(MAX_MULTIPV, legalCount))
         }
         wasmEngine.sendCommand("setoption name MultiPV value $searchPv")
         wasmEngine.sendCommand("position fen ${pos.toFen()}")
+        val clampedMovetime = movetimeMs.coerceIn(80, 30_000)
         wasmSearchActive = true
         var sentStop = false
         try {
             pendingWasmBestMoves++
-            wasmEngine.sendCommand("go movetime ${movetimeMs.coerceIn(80, 30_000)}")
+            wasmEngine.sendCommand("go movetime $clampedMovetime")
 
             val pvMap = HashMap<Int, EngineLine>()
             val turnSign = if (pos.whiteToMove) 1 else -1
             var bestMove: String? = null
             var gotBestMove = false
-            val timeoutAt = System.currentTimeMillis() + movetimeMs + 2800L
+            val timeoutAt = System.currentTimeMillis() + clampedMovetime + 2800L
 
             while (System.currentTimeMillis() < timeoutAt) {
                 if (!sentStop && reqGen != generation.get()) {
                     wasmEngine.sendCommand("stop")
                     sentStop = true
                 }
-                val line = wasmEngine.pollLine(100L) ?: continue
-                if (line.startsWith("__error__:")) {
-                    throw IOException(line)
-                }
-                if (line.startsWith("info ") && line.contains(" pv ")) {
-                    val parsed = parseInfoLine(pos, line, turnSign)
-                    if (parsed != null) {
-                        pvMap[parsed.rank] = parsed
+                val ev = wasmEngine.pollEvent(100L) ?: continue
+                when (ev) {
+                    is WebViewStockfishEngine.EngineEvent.Error -> throw WasmEngineFatalException(ev.reason)
+                    WebViewStockfishEngine.EngineEvent.Booted -> continue
+                    is WebViewStockfishEngine.EngineEvent.UciLine -> {
+                        val line = ev.text
+                        if (line.startsWith("info ") && line.contains(" pv ")) {
+                            val parsed = parseInfoLine(pos, line, turnSign)
+                            if (parsed != null) {
+                                pvMap[parsed.rank] = parsed
+                            }
+                        } else if (line.startsWith("bestmove ")) {
+                            pendingWasmBestMoves = (pendingWasmBestMoves - 1).coerceAtLeast(0)
+                            gotBestMove = true
+                            val parts = line.split(Regex("\\s+"))
+                            if (parts.size >= 2 && parts[1] != "(none)") {
+                                bestMove = pos.parseUciMove(parts[1])?.uci()
+                            }
+                            break
+                        }
                     }
-                } else if (line.startsWith("bestmove ")) {
-                    pendingWasmBestMoves = (pendingWasmBestMoves - 1).coerceAtLeast(0)
-                    gotBestMove = true
-                    val parts = line.split(Regex("\\s+"))
-                    if (parts.size >= 2 && parts[1] != "(none)") {
-                        bestMove = parts[1]
-                    }
-                    break
                 }
             }
 
@@ -456,10 +584,12 @@ class StockfishUciEngine(private val context: Context) {
     ): AnalysisSnapshot {
         val ordered = pvMap.entries.sortedBy { it.key }.map { it.value }
         val suggestions = MoveQualityClassifier.buildMoveSuggestions(pos, ordered)
-            .take(multipv.coerceAtLeast(1))
+            .take(multipv.coerceIn(1, MAX_MULTIPV))
         val top = ordered.firstOrNull()
-        val chosenBest = bestMove ?: top?.move
-        val chosenSan = chosenBest?.let { uci -> pos.parseUciMove(uci)?.let { pos.toSan(it) } } ?: top?.san
+        val validatedBestMoveObj = bestMove?.let { pos.parseUciMove(it) }
+            ?: top?.move?.let { pos.parseUciMove(it) }
+        val chosenBest = validatedBestMoveObj?.uci()
+        val chosenSan = validatedBestMoveObj?.let { pos.toSan(it) }
 
         return AnalysisSnapshot(
             fen = pos.toFen(),
@@ -472,7 +602,8 @@ class StockfishUciEngine(private val context: Context) {
     }
 
     private fun parseInfoLine(pos: ChessPosition, line: String, turnSign: Int): EngineLine? {
-        val tokens = line.split(' ')
+        if (line.length > MAX_UCI_LINE_LEN) return null
+        val tokens = line.trim().split(' ')
         var depth = 0
         var multipv = 1
         var eval: EvalScore? = null
@@ -481,22 +612,22 @@ class StockfishUciEngine(private val context: Context) {
         while (i < tokens.size) {
             when (tokens[i]) {
                 "depth" -> if (i + 1 < tokens.size) {
-                    depth = tokens[i + 1].toIntOrNull() ?: depth
+                    depth = (tokens[i + 1].toIntOrNull() ?: depth).coerceIn(0, MAX_DEPTH)
                     i++
                 }
                 "multipv" -> if (i + 1 < tokens.size) {
-                    multipv = tokens[i + 1].toIntOrNull() ?: 1
+                    multipv = (tokens[i + 1].toIntOrNull() ?: 1).coerceIn(1, MAX_MULTIPV)
                     i++
                 }
                 "score" -> if (i + 2 < tokens.size) {
                     val kind = tokens[i + 1]
                     val rawVal = tokens[i + 2].toIntOrNull()
                     if (rawVal != null) {
-                        eval = if (kind == "mate") {
-                            EvalScore(EvalType.MATE, rawVal * turnSign)
-                        } else if (kind == "cp") {
-                            EvalScore(EvalType.CP, rawVal * turnSign)
-                        } else null
+                        eval = when (kind) {
+                            "mate" -> EvalScore(EvalType.MATE, rawVal.coerceIn(-MAX_MATE_SCORE, MAX_MATE_SCORE) * turnSign)
+                            "cp" -> EvalScore(EvalType.CP, rawVal.coerceIn(-MAX_CP_SCORE, MAX_CP_SCORE) * turnSign)
+                            else -> null
+                        }
                     }
                     i += 2
                 }
@@ -508,10 +639,17 @@ class StockfishUciEngine(private val context: Context) {
             i++
         }
         if (pvStart < 0 || pvStart >= tokens.size) return null
-        val pvMoves = tokens.subList(pvStart, tokens.size).filter { it.length >= 4 }
+        val pvMoves = ArrayList<String>(min(MAX_PV_MOVES, tokens.size - pvStart))
+        for (idx in pvStart until tokens.size) {
+            val tok = tokens[idx]
+            if (tok.isEmpty()) continue
+            if (!isValidUciMoveToken(tok)) break
+            pvMoves.add(tok)
+            if (pvMoves.size >= MAX_PV_MOVES) break
+        }
         if (pvMoves.isEmpty()) return null
-        val firstUci = pvMoves[0]
-        val moveObj = pos.parseUciMove(firstUci) ?: return null
+        val moveObj = pos.parseUciMove(pvMoves[0]) ?: return null
+        pvMoves[0] = moveObj.uci()
         return EngineLine(
             rank = multipv,
             move = moveObj.uci(),
@@ -522,7 +660,25 @@ class StockfishUciEngine(private val context: Context) {
         )
     }
 
+    private fun isValidUciMoveToken(token: String): Boolean {
+        val len = token.length
+        if (len != 4 && len != 5) return false
+        if (token[0] !in 'a'..'h' || token[1] !in '1'..'8' ||
+            token[2] !in 'a'..'h' || token[3] !in '1'..'8'
+        ) {
+            return false
+        }
+        if (len == 5) {
+            val promo = token[4]
+            if (promo != 'q' && promo != 'r' && promo != 'b' && promo != 'n') return false
+        }
+        return true
+    }
+
     private fun sendCommand(cmd: String) {
+        if (cmd.isEmpty() || cmd.length > MAX_UCI_CMD_LEN || !cmd.all { it.code in 0x20..0x7E }) {
+            return
+        }
         synchronized(writeLock) {
             try {
                 val w = writer ?: return
@@ -535,19 +691,45 @@ class StockfishUciEngine(private val context: Context) {
     }
 
     fun destroyProcess() {
+        val proc: Process?
+        val r: BufferedReader?
+        val w: BufferedWriter?
+        synchronized(processLock) {
+            proc = process
+            r = reader
+            w = writer
+            process = null
+            reader = null
+            writer = null
+            pendingNativeBestMoves = 0
+        }
+        synchronized(writeLock) {
+            try {
+                w?.write("quit\n")
+                w?.flush()
+            } catch (_: Exception) {
+            }
+            try {
+                w?.close()
+            } catch (_: Exception) {
+            }
+        }
         try {
-            writer?.write("quit\n")
-            writer?.flush()
+            proc?.inputStream?.close()
         } catch (_: Exception) {
         }
         try {
-            process?.destroy()
+            r?.close()
         } catch (_: Exception) {
         }
-        process = null
-        reader = null
-        writer = null
-        pendingNativeBestMoves = 0
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                proc?.destroyForcibly()
+            } else {
+                proc?.destroy()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     fun shutdown() {
@@ -555,9 +737,17 @@ class StockfishUciEngine(private val context: Context) {
         destroyProcess()
         wasmEngine.destroy()
         executor.shutdownNow()
+        watchdog.shutdownNow()
     }
 
     companion object {
         private const val MAX_CACHE_ENTRIES = 64
+        private const val MAX_UCI_CMD_LEN = 256
+        private const val MAX_UCI_LINE_LEN = 4096
+        private const val MAX_DEPTH = 256
+        private const val MAX_MULTIPV = 6
+        private const val MAX_MATE_SCORE = 1_000
+        private const val MAX_CP_SCORE = 100_000
+        private const val MAX_PV_MOVES = 16
     }
 }

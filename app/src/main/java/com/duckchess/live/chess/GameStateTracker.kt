@@ -1371,7 +1371,7 @@ class GameStateTracker {
     private fun boardDiff(a: ChessPosition, b: ChessPosition): Int {
         var d = 0
         for (sq in 0 until 64) {
-            if (a.board[sq] != b.board[sq]) d++
+            if (a.pieceAt(sq) != b.pieceAt(sq)) d++
         }
         return d
     }

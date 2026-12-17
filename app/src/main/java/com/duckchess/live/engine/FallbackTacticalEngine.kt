@@ -115,7 +115,7 @@ class FallbackTacticalEngine {
     private fun evaluate(pos: ChessPosition): Int {
         var whiteScore = 0
         for (sq in 0 until 64) {
-            val ch = pos.board[sq]
+            val ch = pos.pieceAt(sq)
             if (ch == '.') continue
             val isW = ch.isUpperCase()
             val pstSq = if (isW) sq else ((7 - (sq / 8)) * 8 + (sq % 8))

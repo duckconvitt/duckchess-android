@@ -1,13 +1,16 @@
 package com.duckchess.live.service
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -25,12 +28,15 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import com.duckchess.live.R
 import com.duckchess.live.chess.ChessPosition
 import com.duckchess.live.chess.GameStateTracker
@@ -77,17 +83,31 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private var floatingHudView: FloatingHudView? = null
     private var hudParams: WindowManager.LayoutParams? = null
 
+    @Volatile
     private var mediaProjection: MediaProjection? = null
+
+    @Volatile
     private var projectionCallback: MediaProjection.Callback? = null
+
+    @Volatile
     private var virtualDisplay: VirtualDisplay? = null
+
+    @Volatile
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
+
+    @Volatile
     private var captureHandler: Handler? = null
     private var lastAppliedSettings: LiveSettings? = null
     private val engineReqGen = AtomicLong(0L)
 
     @Volatile
     private var serviceAlive = false
+
+    @Volatile
+    private var isDeviceScreenInteractive = true
+
+    private var screenReceiverRegistered = false
 
     @Volatile
     private var pendingSync = false
@@ -184,10 +204,60 @@ class LiveAnalyzerService : Service(), SettingsListener {
         restoreOverlaysAfterSync()
     }
 
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isDeviceScreenInteractive = false
+                    val h = captureHandler
+                    if (h != null) {
+                        h.post {
+                            try {
+                                imageReader?.acquireLatestImage()?.close()
+                            } catch (_: Throwable) {
+                            }
+                            scrubCaptureMemory(releaseArrays = false)
+                        }
+                    } else {
+                        scrubCaptureMemory(releaseArrays = false)
+                    }
+                    mainHandler.post {
+                        updateOverlayVisibilityForHostApp(LiveStateRepository.isMainActivityVisible)
+                    }
+                }
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT -> {
+                    val pm = getSystemService(PowerManager::class.java)
+                    val km = getSystemService(KeyguardManager::class.java)
+                    val interactive = pm?.isInteractive == true
+                    val unlocked = interactive && km?.isKeyguardLocked == false
+                    isDeviceScreenInteractive = interactive
+                    if (!unlocked) {
+                        val h = captureHandler
+                        if (h != null) {
+                            h.post {
+                                try {
+                                    imageReader?.acquireLatestImage()?.close()
+                                } catch (_: Throwable) {
+                                }
+                                scrubCaptureMemory(releaseArrays = false)
+                            }
+                        }
+                    }
+                    mainHandler.post {
+                        updateOverlayVisibilityForHostApp(LiveStateRepository.isMainActivityVisible)
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
         serviceAlive = true
+        val pm = getSystemService(PowerManager::class.java)
+        isDeviceScreenInteractive = pm?.isInteractive != false
         settingsStore = SettingsStore.get(this)
         lastAppliedSettings = settingsStore.settings
         stockfish = StockfishUciEngine(this)
@@ -200,12 +270,27 @@ class LiveAnalyzerService : Service(), SettingsListener {
         if (!serviceAlive) {
             return
         }
+        ContextCompat.registerReceiver(
+            this,
+            screenStateReceiver,
+            IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        screenReceiverRegistered = true
         updateOverlayVisibilityForHostApp(LiveStateRepository.isMainActivityVisible)
         LiveStateRepository.onMainActivityVisibilityChanged = { inHostApp ->
             mainHandler.post {
                 updateOverlayVisibilityForHostApp(inHostApp)
             }
-            if (!inHostApp && mediaProjection != null && LiveStateRepository.current.hasProjection) {
+            if (!inHostApp &&
+                isScreenUnlockedAndInteractive() &&
+                mediaProjection != null &&
+                LiveStateRepository.current.hasProjection
+            ) {
                 triggerCleanSync(180L)
             }
         }
@@ -232,7 +317,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
         }
         when (intent?.action) {
             ACTION_STOP -> {
-                stopSelf()
+                stopFullService()
                 return START_NOT_STICKY
             }
             ACTION_SYNC_NOW -> {
@@ -249,8 +334,11 @@ class LiveAnalyzerService : Service(), SettingsListener {
             }
             ACTION_START_PROJECTION -> {
                 val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-                @Suppress("DEPRECATION")
-                val data: Intent? = intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                val data: Intent? = IntentCompat.getParcelableExtra(
+                    intent,
+                    EXTRA_RESULT_DATA,
+                    Intent::class.java
+                )
                 if (code == Activity.RESULT_OK && data != null) {
                     startAsForeground()
                     startScreenCapture(code, data)
@@ -394,7 +482,8 @@ class LiveAnalyzerService : Service(), SettingsListener {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -421,12 +510,12 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 }
 
                 override fun onStopClicked() {
-                    stopSelf()
+                    stopFullService()
                 }
 
                 override fun onOpenInAppWebClicked() {
                     InAppChessActivity.launch(this@LiveAnalyzerService, fromService = true)
-                    mainHandler.postDelayed({ stopSelf() }, 150L)
+                    mainHandler.postDelayed({ stopFullService() }, 150L)
                 }
             }
         )
@@ -494,12 +583,14 @@ class LiveAnalyzerService : Service(), SettingsListener {
         // Android 14+ (API 34+) REQUIRES registerCallback BEFORE createVirtualDisplay
         val cb = object : MediaProjection.Callback() {
             override fun onStop() {
+                if (projectionCallback !== this || mediaProjection !== proj) {
+                    return
+                }
+                projectionCallback = null
+                mediaProjection = null
                 try {
                     proj.unregisterCallback(this)
                 } catch (_: Exception) {
-                }
-                if (projectionCallback === this) {
-                    projectionCallback = null
                 }
                 try {
                     virtualDisplay?.release()
@@ -507,28 +598,25 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 }
                 virtualDisplay = null
                 try {
+                    imageReader?.acquireLatestImage()?.close()
+                } catch (_: Throwable) {
+                }
+                try {
                     imageReader?.close()
                 } catch (_: Exception) {
                 }
                 imageReader = null
-                if (mediaProjection === proj) {
-                    mediaProjection = null
-                }
-                releaseLatestFrameBitmap()
+                scrubCaptureMemory(releaseArrays = true)
                 hasValidBoardSync = false
                 modalOccludedActive = false
+                pendingSync = false
+                pendingManualSync = false
                 engineReqGen.incrementAndGet()
                 stockfish.stopCurrentSearch()
-                mainHandler.post {
-                    restoreOverlaysAfterSync()
-                    LiveStateRepository.update {
-                        it.copy(
-                            hasProjection = false,
-                            isModalOccluded = false,
-                            statusMessage = "Quyền quay màn hình đã dừng — bấm ↻ để cấp lại"
-                        )
+                if (serviceAlive) {
+                    mainHandler.post {
+                        stopFullService()
                     }
-                    floatingHudView?.render(LiveStateRepository.current)
                 }
             }
         }
@@ -568,8 +656,16 @@ class LiveAnalyzerService : Service(), SettingsListener {
         scheduleNextFrame(80L)
     }
 
+    private fun isScreenUnlockedAndInteractive(): Boolean {
+        if (!isDeviceScreenInteractive) return false
+        val pm = getSystemService(PowerManager::class.java)
+        val km = getSystemService(KeyguardManager::class.java)
+        return (pm?.isInteractive == true) && (km?.isKeyguardLocked == false)
+    }
+
     private fun updateOverlayVisibilityForHostApp(inHostApp: Boolean) {
-        val vis = if (inHostApp) View.GONE else View.VISIBLE
+        if (!serviceAlive) return
+        val vis = if (!inHostApp && isScreenUnlockedAndInteractive()) View.VISIBLE else View.GONE
         boardOverlayView?.visibility = vis
         floatingHudView?.visibility = vis
     }
@@ -584,8 +680,30 @@ class LiveAnalyzerService : Service(), SettingsListener {
         val old = latestFrameBitmap
         latestFrameBitmap = null
         if (old != null && !old.isRecycled) {
+            try {
+                old.eraseColor(0)
+            } catch (_: Throwable) {
+            }
             old.recycle()
         }
+    }
+
+    private fun scrubCaptureMemory(releaseArrays: Boolean = false) {
+        releaseLatestFrameBitmap()
+        latestFrameTimestampMs = 0L
+        val buf = framePixelsBuffer
+        if (buf.isNotEmpty()) {
+            buf.fill(0)
+        }
+        if (releaseArrays) {
+            framePixelsBuffer = IntArray(0)
+        }
+        prevFrameThumb?.fill(0)
+        prevFrameThumb = null
+        lastEvaluatedThumb?.fill(0)
+        lastEvaluatedThumb = null
+        lastFailedProbeThumb?.fill(0)
+        lastFailedProbeThumb = null
     }
 
     private fun setHudTouchable(touchable: Boolean) {
@@ -654,8 +772,24 @@ class LiveAnalyzerService : Service(), SettingsListener {
         var nextDelay = 55L
         var img: Image? = null
         try {
+            val pm = getSystemService(PowerManager::class.java)
+            val km = getSystemService(KeyguardManager::class.java)
+            if (!isDeviceScreenInteractive || pm?.isInteractive == false || km?.isKeyguardLocked == true) {
+                try {
+                    imageReader?.acquireLatestImage()?.close()
+                } catch (_: Throwable) {
+                }
+                scrubCaptureMemory(releaseArrays = false)
+                nextDelay = 500L
+                return
+            }
             if (LiveStateRepository.isMainActivityVisible) {
-                // Pause screen scanning while user is inside duckchess main UI
+                // Pause screen scanning and scrub previous screen pixels while user is inside duckchess main UI
+                try {
+                    imageReader?.acquireLatestImage()?.close()
+                } catch (_: Throwable) {
+                }
+                scrubCaptureMemory(releaseArrays = false)
                 nextDelay = 220L
                 return
             }
@@ -681,6 +815,10 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     latestFrameBitmap = decoded
                     latestFrameTimestampMs = now
                     if (oldBmp != null && oldBmp !== decoded && !oldBmp.isRecycled) {
+                        try {
+                            oldBmp.eraseColor(0)
+                        } catch (_: Throwable) {
+                        }
                         oldBmp.recycle()
                     }
                     gotFreshImage = true
@@ -689,8 +827,16 @@ class LiveAnalyzerService : Service(), SettingsListener {
 
             val bmp = latestFrameBitmap
             if (bmp == null || bmp.isRecycled) {
-                requestCompositorNudge()
-                nextDelay = 50L
+                if (pendingSync || hasValidBoardSync) {
+                    requestCompositorNudge()
+                    nextDelay = 50L
+                } else {
+                    if (now - lastAutoProbeMs >= 700L) {
+                        lastAutoProbeMs = now
+                        requestCompositorNudge()
+                    }
+                    nextDelay = 350L
+                }
                 return
             }
 
@@ -705,6 +851,10 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 pendingSync = false
                 pendingManualSync = false
                 handleSyncFrame(bmp, isManualUserSync = isManual)
+                if (!hasValidBoardSync) {
+                    if (framePixelsBuffer.isNotEmpty()) framePixelsBuffer.fill(0)
+                    releaseLatestFrameBitmap()
+                }
                 staticSinceMs = now
                 nextDelay = if (modalOccludedActive) 750L else if (!hasValidBoardSync) 380L else 60L
             } else if (!hasValidBoardSync) {
@@ -714,6 +864,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     curFullThumb != null &&
                     maxSquareDiff48(prevFailed, curFullThumb) <= 2.5f
                 if (staticFailedUnchanged) {
+                    releaseLatestFrameBitmap()
                     if (!gotFreshImage && (now - lastAutoProbeMs) >= 1400L) {
                         lastAutoProbeMs = now
                         requestCompositorNudge()
@@ -724,6 +875,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     requestCompositorNudge()
                     if (isFrameBlackedOut(bmp)) {
                         recordBlackFrameObservation(isBlack = true)
+                        releaseLatestFrameBitmap()
                         lastFailedProbeThumb = curFullThumb
                         nextDelay = 380L
                     } else {
@@ -746,15 +898,21 @@ class LiveAnalyzerService : Service(), SettingsListener {
                                 triggerCleanSync(150L)
                                 nextDelay = 80L
                             } else {
+                                releaseLatestFrameBitmap()
                                 lastFailedProbeThumb = curFullThumb
                                 nextDelay = 380L
                             }
                         } else {
+                            if (framePixelsBuffer.isNotEmpty()) {
+                                framePixelsBuffer.fill(0)
+                            }
+                            releaseLatestFrameBitmap()
                             lastFailedProbeThumb = curFullThumb
                             nextDelay = 380L
                         }
                     }
                 } else {
+                    releaseLatestFrameBitmap()
                     nextDelay = 160L
                 }
             } else if (modalOccludedActive) {
@@ -891,8 +1049,10 @@ class LiveAnalyzerService : Service(), SettingsListener {
     }
 
     private fun resetLiveTrackingCache(clearEvaluatedThumb: Boolean = true) {
+        prevFrameThumb?.fill(0)
         prevFrameThumb = null
         if (clearEvaluatedThumb) {
+            lastEvaluatedThumb?.fill(0)
             lastEvaluatedThumb = null
         }
         holdingPieceSinceMs = 0L
@@ -1100,6 +1260,9 @@ class LiveAnalyzerService : Service(), SettingsListener {
             val pixels = if (frameBlack) null else getFramePixels(bmp)
             val detected = if (pixels != null) BoardDetector.locateBoard(pixels, bmp.width, bmp.height) else null
             if (detected == null || detected.size < 80 || pixels == null) {
+                if (framePixelsBuffer.isNotEmpty()) {
+                    framePixelsBuffer.fill(0)
+                }
                 hasValidBoardSync = false
                 modalOccludedActive = false
                 detectedNormRect = null
@@ -1937,6 +2100,10 @@ class LiveAnalyzerService : Service(), SettingsListener {
         bmp.copyPixelsFromBuffer(buffer)
         return if (bmp.width != width) {
             val cropped = Bitmap.createBitmap(bmp, 0, 0, width, height)
+            try {
+                bmp.eraseColor(0)
+            } catch (_: Throwable) {
+            }
             bmp.recycle()
             cropped
         } else {
@@ -1964,6 +2131,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
             } catch (_: Exception) {
             }
         }
+        handler?.removeCallbacksAndMessages(null)
         try {
             vd?.release()
         } catch (_: Exception) {
@@ -1973,51 +2141,104 @@ class LiveAnalyzerService : Service(), SettingsListener {
         } catch (_: Exception) {
         }
 
-        // Close ImageReader and recycle latestFrameBitmap on captureHandler BEFORE quitSafely()
+        // Close ImageReader and scrub/recycle capture memory on captureHandler BEFORE quitSafely()
         // so JNI surfaces/bitmaps are never torn down concurrently across threads.
         if (thread != null && thread.isAlive && handler != null) {
             if (Looper.myLooper() == thread.looper) {
                 handler.removeCallbacksAndMessages(null)
                 try {
+                    reader?.acquireLatestImage()?.close()
+                } catch (_: Throwable) {
+                }
+                try {
                     reader?.close()
                 } catch (_: Exception) {
                 }
-                releaseLatestFrameBitmap()
+                scrubCaptureMemory(releaseArrays = true)
                 thread.quitSafely()
             } else {
                 handler.removeCallbacksAndMessages(null)
                 val latch = CountDownLatch(1)
                 val posted = handler.post {
                     try {
+                        reader?.acquireLatestImage()?.close()
+                    } catch (_: Throwable) {
+                    }
+                    try {
                         reader?.close()
                     } catch (_: Exception) {
                     }
-                    releaseLatestFrameBitmap()
+                    scrubCaptureMemory(releaseArrays = true)
                     thread.quitSafely()
                     latch.countDown()
                 }
                 if (posted) {
                     try {
-                        latch.await(200L, TimeUnit.MILLISECONDS)
+                        if (!latch.await(200L, TimeUnit.MILLISECONDS)) {
+                            scrubCaptureMemory(releaseArrays = true)
+                        }
                     } catch (_: InterruptedException) {
+                        scrubCaptureMemory(releaseArrays = true)
                     }
                 } else {
+                    try {
+                        reader?.acquireLatestImage()?.close()
+                    } catch (_: Throwable) {
+                    }
                     try {
                         reader?.close()
                     } catch (_: Exception) {
                     }
-                    releaseLatestFrameBitmap()
+                    scrubCaptureMemory(releaseArrays = true)
                     thread.quitSafely()
                 }
             }
         } else {
             try {
+                reader?.acquireLatestImage()?.close()
+            } catch (_: Throwable) {
+            }
+            try {
                 reader?.close()
             } catch (_: Exception) {
             }
-            releaseLatestFrameBitmap()
+            scrubCaptureMemory(releaseArrays = true)
             thread?.quitSafely()
         }
+    }
+
+    private fun stopFullService() {
+        serviceAlive = false
+        engineReqGen.incrementAndGet()
+        mainHandler.removeCallbacksAndMessages(null)
+        stopCaptureOnly()
+        scrubCaptureMemory(releaseArrays = true)
+        val wm = windowManager
+        if (wm != null) {
+            boardOverlayView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+            floatingHudView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        }
+        boardOverlayView = null
+        floatingHudView = null
+        LiveStateRepository.update {
+            it.copy(
+                serviceRunning = false,
+                hasProjection = false,
+                isProtectedBlackFrame = false,
+                isModalOccluded = false,
+                statusMessage = "Đã dừng theo dõi trực tiếp"
+            )
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Exception) {
+        }
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -2026,6 +2247,13 @@ class LiveAnalyzerService : Service(), SettingsListener {
         engineReqGen.incrementAndGet()
         LiveStateRepository.onMainActivityVisibilityChanged = null
         LiveStateRepository.removeThemeClearListener(themeClearListener)
+        if (screenReceiverRegistered) {
+            screenReceiverRegistered = false
+            try {
+                unregisterReceiver(screenStateReceiver)
+            } catch (_: Exception) {
+            }
+        }
         try {
             displayManager?.unregisterDisplayListener(displayListener)
         } catch (_: Exception) {
@@ -2033,6 +2261,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
         mainHandler.removeCallbacksAndMessages(null)
         settingsStore.removeListener(this)
         stopCaptureOnly()
+        scrubCaptureMemory(releaseArrays = true)
         stockfish.shutdown()
         val wm = windowManager
         if (wm != null) {

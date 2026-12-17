@@ -7,13 +7,19 @@ import kotlin.math.abs
  * Square indexing: sq = rank * 8 + file (a1=0, b1=1, ..., h8=63).
  */
 class ChessPosition private constructor(
-    val board: CharArray,
+    private val rawBoard: CharArray,
     val whiteToMove: Boolean,
     val castlingMask: Int, // bit 0: K, bit 1: Q, bit 2: k, bit 3: q
     val epSquare: Int,     // -1 if none, else 0..63
     val halfmoveClock: Int,
     val fullmoveNumber: Int
 ) {
+    /**
+     * Returns a defensive copy so external callers can never mutate internal bitboard-backed state.
+     */
+    val board: CharArray
+        get() = rawBoard.copyOf()
+
     data class Move(
         val from: Int,
         val to: Int,
@@ -45,7 +51,7 @@ class ChessPosition private constructor(
         var q = 0L
         var k = 0L
         for (sq in 0 until 64) {
-            val ch = board[sq]
+            val ch = rawBoard[sq]
             if (ch == '.') continue
             val bit = 1L shl sq
             if (ch.isUpperCase()) w = w or bit else b = b or bit
@@ -70,7 +76,7 @@ class ChessPosition private constructor(
     }
 
     fun copy(): ChessPosition = ChessPosition(
-        board.copyOf(),
+        rawBoard.copyOf(),
         whiteToMove,
         castlingMask,
         epSquare,
@@ -81,7 +87,7 @@ class ChessPosition private constructor(
     fun withTurn(newWhiteToMove: Boolean): ChessPosition {
         if (newWhiteToMove == whiteToMove) return this
         return ChessPosition(
-            board.copyOf(),
+            rawBoard.copyOf(),
             newWhiteToMove,
             castlingMask,
             -1,
@@ -100,7 +106,7 @@ class ChessPosition private constructor(
         var wTotal = 0
         var bTotal = 0
         for (sq in 0 until 64) {
-            val ch = board[sq]
+            val ch = rawBoard[sq]
             if (ch == '.') continue
             if (ch.isUpperCase()) wTotal++ else bTotal++
             when (ch) {
@@ -140,28 +146,28 @@ class ChessPosition private constructor(
      * even after a mid-game resync).
      */
     fun withInferredHomeCastlingRights(): ChessPosition {
-        val inferred = castlingMask or inferHomeCastlingMask(board)
+        val inferred = castlingMask or inferHomeCastlingMask(rawBoard)
         if (inferred == castlingMask) return this
-        return ChessPosition(board.copyOf(), whiteToMove, inferred, epSquare, halfmoveClock, fullmoveNumber)
+        return ChessPosition(rawBoard.copyOf(), whiteToMove, inferred, epSquare, halfmoveClock, fullmoveNumber)
     }
 
-    fun pieceAt(sq: Int): Char = board[sq]
+    fun pieceAt(sq: Int): Char = rawBoard[sq]
 
     fun matchesMoveGeometry(
         from: Int,
         to: Int,
-        movedPiece: Char = if (to in 0..63) board[to] else '.'
-    ): Boolean = Companion.matchesMoveGeometry(movedPiece, from, to, board)
+        movedPiece: Char = if (to in 0..63) rawBoard[to] else '.'
+    ): Boolean = Companion.matchesMoveGeometry(movedPiece, from, to, rawBoard)
 
     fun matchesMoveGeometry(piece: Char, from: Int, to: Int): Boolean =
-        Companion.matchesMoveGeometry(piece, from, to, board)
+        Companion.matchesMoveGeometry(piece, from, to, rawBoard)
 
     fun boardFen(): String {
         val sb = StringBuilder(72)
         for (rank in 7 downTo 0) {
             var empty = 0
             for (file in 0 until 8) {
-                val ch = board[rank * 8 + file]
+                val ch = rawBoard[rank * 8 + file]
                 if (ch == '.') {
                     empty++
                 } else {
@@ -196,7 +202,7 @@ class ChessPosition private constructor(
     fun kingSquare(white: Boolean): Int {
         val target = if (white) 'K' else 'k'
         for (sq in 0 until 64) {
-            if (board[sq] == target) return sq
+            if (rawBoard[sq] == target) return sq
         }
         return -1
     }
@@ -209,8 +215,8 @@ class ChessPosition private constructor(
         val enemyPawn = if (byWhite) 'P' else 'p'
         val pawnSourceRank = if (byWhite) targetRank - 1 else targetRank + 1
         if (pawnSourceRank in 0..7) {
-            if (targetFile - 1 >= 0 && board[pawnSourceRank * 8 + targetFile - 1] == enemyPawn) return true
-            if (targetFile + 1 < 8 && board[pawnSourceRank * 8 + targetFile + 1] == enemyPawn) return true
+            if (targetFile - 1 >= 0 && rawBoard[pawnSourceRank * 8 + targetFile - 1] == enemyPawn) return true
+            if (targetFile + 1 < 8 && rawBoard[pawnSourceRank * 8 + targetFile + 1] == enemyPawn) return true
         }
 
         // Knight attacks
@@ -218,7 +224,7 @@ class ChessPosition private constructor(
         for (d in KNIGHT_DELTAS) {
             val nr = targetRank + d[0]
             val nf = targetFile + d[1]
-            if (nr in 0..7 && nf in 0..7 && board[nr * 8 + nf] == enemyKnight) return true
+            if (nr in 0..7 && nf in 0..7 && rawBoard[nr * 8 + nf] == enemyKnight) return true
         }
 
         // King attacks
@@ -228,7 +234,7 @@ class ChessPosition private constructor(
                 if (dr == 0 && df == 0) continue
                 val nr = targetRank + dr
                 val nf = targetFile + df
-                if (nr in 0..7 && nf in 0..7 && board[nr * 8 + nf] == enemyKing) return true
+                if (nr in 0..7 && nf in 0..7 && rawBoard[nr * 8 + nf] == enemyKing) return true
             }
         }
 
@@ -239,7 +245,7 @@ class ChessPosition private constructor(
             var nr = targetRank + dir[0]
             var nf = targetFile + dir[1]
             while (nr in 0..7 && nf in 0..7) {
-                val ch = board[nr * 8 + nf]
+                val ch = rawBoard[nr * 8 + nf]
                 if (ch != '.') {
                     if (ch == enemyRook || ch == enemyQueen) return true
                     break
@@ -255,7 +261,7 @@ class ChessPosition private constructor(
             var nr = targetRank + dir[0]
             var nf = targetFile + dir[1]
             while (nr in 0..7 && nf in 0..7) {
-                val ch = board[nr * 8 + nf]
+                val ch = rawBoard[nr * 8 + nf]
                 if (ch != '.') {
                     if (ch == enemyBishop || ch == enemyQueen) return true
                     break
@@ -276,7 +282,7 @@ class ChessPosition private constructor(
         var wk = 0
         var bk = 0
         for (sq in 0 until 64) {
-            val ch = board[sq]
+            val ch = rawBoard[sq]
             if (ch == 'K') wk++
             else if (ch == 'k') bk++
             else if (ch == 'P' || ch == 'p') {
@@ -293,7 +299,7 @@ class ChessPosition private constructor(
     fun legalMoves(): List<Move> {
         val pseudo = ArrayList<Move>(48)
         for (sq in 0 until 64) {
-            val ch = board[sq]
+            val ch = rawBoard[sq]
             if (ch == '.') continue
             val isW = ch.isUpperCase()
             if (isW != whiteToMove) continue
@@ -307,7 +313,7 @@ class ChessPosition private constructor(
                     val r1 = rank + dir
                     if (r1 in 0..7) {
                         val fSq = r1 * 8 + file
-                        if (board[fSq] == '.') {
+                        if (rawBoard[fSq] == '.') {
                             if (r1 == promoRank) {
                                 addPromotions(pseudo, sq, fSq)
                             } else {
@@ -315,7 +321,7 @@ class ChessPosition private constructor(
                                 if (rank == startRank) {
                                     val r2 = rank + 2 * dir
                                     val fSq2 = r2 * 8 + file
-                                    if (board[fSq2] == '.') {
+                                    if (rawBoard[fSq2] == '.') {
                                         pseudo.add(Move(sq, fSq2))
                                     }
                                 }
@@ -325,7 +331,7 @@ class ChessPosition private constructor(
                             val nf = file + df
                             if (nf !in 0..7) continue
                             val cSq = r1 * 8 + nf
-                            val target = board[cSq]
+                            val target = rawBoard[cSq]
                             if (target != '.' && target.isUpperCase() != isW) {
                                 if (r1 == promoRank) {
                                     addPromotions(pseudo, sq, cSq)
@@ -344,7 +350,7 @@ class ChessPosition private constructor(
                         val nf = file + d[1]
                         if (nr in 0..7 && nf in 0..7) {
                             val tSq = nr * 8 + nf
-                            val target = board[tSq]
+                            val target = rawBoard[tSq]
                             if (target == '.' || target.isUpperCase() != isW) {
                                 pseudo.add(Move(sq, tSq))
                             }
@@ -365,7 +371,7 @@ class ChessPosition private constructor(
                             val nf = file + df
                             if (nr in 0..7 && nf in 0..7) {
                                 val tSq = nr * 8 + nf
-                                val target = board[tSq]
+                                val target = rawBoard[tSq]
                                 if (target == '.' || target.isUpperCase() != isW) {
                                     pseudo.add(Move(sq, tSq))
                                 }
@@ -375,26 +381,26 @@ class ChessPosition private constructor(
                     // Castling
                     if (isW && sq == 4) {
                         if ((castlingMask and CASTLE_WK) != 0 &&
-                            board[5] == '.' && board[6] == '.' && board[7] == 'R' &&
+                            rawBoard[5] == '.' && rawBoard[6] == '.' && rawBoard[7] == 'R' &&
                             !isAttackedBy(4, false) && !isAttackedBy(5, false) && !isAttackedBy(6, false)
                         ) {
                             pseudo.add(Move(4, 6))
                         }
                         if ((castlingMask and CASTLE_WQ) != 0 &&
-                            board[3] == '.' && board[2] == '.' && board[1] == '.' && board[0] == 'R' &&
+                            rawBoard[3] == '.' && rawBoard[2] == '.' && rawBoard[1] == '.' && rawBoard[0] == 'R' &&
                             !isAttackedBy(4, false) && !isAttackedBy(3, false) && !isAttackedBy(2, false)
                         ) {
                             pseudo.add(Move(4, 2))
                         }
                     } else if (!isW && sq == 60) {
                         if ((castlingMask and CASTLE_BK) != 0 &&
-                            board[61] == '.' && board[62] == '.' && board[63] == 'r' &&
+                            rawBoard[61] == '.' && rawBoard[62] == '.' && rawBoard[63] == 'r' &&
                             !isAttackedBy(60, true) && !isAttackedBy(61, true) && !isAttackedBy(62, true)
                         ) {
                             pseudo.add(Move(60, 62))
                         }
                         if ((castlingMask and CASTLE_BQ) != 0 &&
-                            board[59] == '.' && board[58] == '.' && board[57] == '.' && board[56] == 'r' &&
+                            rawBoard[59] == '.' && rawBoard[58] == '.' && rawBoard[57] == '.' && rawBoard[56] == 'r' &&
                             !isAttackedBy(60, true) && !isAttackedBy(59, true) && !isAttackedBy(58, true)
                         ) {
                             pseudo.add(Move(60, 58))
@@ -434,7 +440,7 @@ class ChessPosition private constructor(
             var nf = file + dir[1]
             while (nr in 0..7 && nf in 0..7) {
                 val tSq = nr * 8 + nf
-                val target = board[tSq]
+                val target = rawBoard[tSq]
                 if (target == '.') {
                     list.add(Move(sq, tSq))
                 } else {
@@ -450,11 +456,11 @@ class ChessPosition private constructor(
     }
 
     fun parseUciMove(uci: String): Move? {
-        if (uci.length < 4) return null
+        if (uci.length < 4 || uci.length > 5) return null
         val from = parseSquare(uci.substring(0, 2))
         val to = parseSquare(uci.substring(2, 4))
         if (from < 0 || to < 0) return null
-        val promo = if (uci.length >= 5) uci[4].lowercaseChar() else '\u0000'
+        val promo = if (uci.length == 5) uci[4].lowercaseChar() else '\u0000'
         val candidate = Move(from, to, promo)
         return legalMoves().firstOrNull { it == candidate }
     }
@@ -462,8 +468,8 @@ class ChessPosition private constructor(
     fun isLegal(move: Move): Boolean = legalMoves().any { it == move }
 
     fun isCapture(move: Move): Boolean {
-        if (board[move.to] != '.') return true
-        val moving = board[move.from]
+        if (rawBoard[move.to] != '.') return true
+        val moving = rawBoard[move.from]
         return moving.lowercaseChar() == 'p' && move.to == epSquare
     }
 
@@ -483,7 +489,7 @@ class ChessPosition private constructor(
     }
 
     fun applyMoveUnchecked(move: Move): ChessPosition {
-        val nextBoard = board.copyOf()
+        val nextBoard = rawBoard.copyOf()
         val moving = nextBoard[move.from]
         val captured = nextBoard[move.to]
         var nextCastle = castlingMask
@@ -492,7 +498,9 @@ class ChessPosition private constructor(
         // En passant capture
         if (moving.lowercaseChar() == 'p' && move.to == epSquare && captured == '.') {
             val capSq = if (whiteToMove) move.to - 8 else move.to + 8
-            nextBoard[capSq] = '.'
+            if (capSq in 0..63) {
+                nextBoard[capSq] = '.'
+            }
         }
 
         // Castling rook move
@@ -535,11 +543,19 @@ class ChessPosition private constructor(
         if (move.from == 63 || move.to == 63) nextCastle = nextCastle and CASTLE_BK.inv()
 
         val resetClock = moving.lowercaseChar() == 'p' || captured != '.' || (moving.lowercaseChar() == 'p' && move.to == epSquare)
-        val nextHalf = if (resetClock) 0 else halfmoveClock + 1
-        val nextFull = if (whiteToMove) fullmoveNumber else fullmoveNumber + 1
+        val nextHalf = if (resetClock) {
+            0
+        } else {
+            (halfmoveClock.coerceIn(0, MAX_HALFMOVE_CLOCK) + 1).coerceAtMost(MAX_HALFMOVE_CLOCK)
+        }
+        val nextFull = if (whiteToMove) {
+            fullmoveNumber.coerceIn(1, MAX_FULLMOVE_NUMBER)
+        } else {
+            (fullmoveNumber.coerceIn(1, MAX_FULLMOVE_NUMBER) + 1).coerceAtMost(MAX_FULLMOVE_NUMBER)
+        }
 
         return ChessPosition(
-            board = nextBoard,
+            rawBoard = nextBoard,
             whiteToMove = !whiteToMove,
             castlingMask = nextCastle,
             epSquare = nextEp,
@@ -549,7 +565,7 @@ class ChessPosition private constructor(
     }
 
     fun toSan(move: Move): String {
-        val moving = board[move.from]
+        val moving = rawBoard[move.from]
         if (moving == '.') return move.uci()
         val kind = moving.lowercaseChar()
         if (kind == 'k' && abs((move.to and 7) - (move.from and 7)) == 2) {
@@ -572,7 +588,7 @@ class ChessPosition private constructor(
         } else {
             sb.append(kind.uppercaseChar())
             val samePiecePeers = legalMoves().filter {
-                it.to == move.to && it.from != move.from && board[it.from] == moving
+                it.to == move.to && it.from != move.from && rawBoard[it.from] == moving
             }
             if (samePiecePeers.isNotEmpty()) {
                 val fromFile = move.from and 7
@@ -609,6 +625,10 @@ class ChessPosition private constructor(
         const val CASTLE_WQ = 2
         const val CASTLE_BK = 4
         const val CASTLE_BQ = 8
+
+        private const val MAX_FEN_LENGTH = 160
+        private const val MAX_HALFMOVE_CLOCK = 1_000
+        private const val MAX_FULLMOVE_NUMBER = 10_000
 
         private val KNIGHT_DELTAS = arrayOf(
             intArrayOf(-2, -1), intArrayOf(-2, 1),
@@ -650,7 +670,10 @@ class ChessPosition private constructor(
         }
 
         fun fromFen(fen: String): ChessPosition? {
-            val parts = fen.trim().split(Regex("\\s+"))
+            if (fen.length > MAX_FEN_LENGTH) return null
+            val trimmed = fen.trim()
+            if (trimmed.isEmpty()) return null
+            val parts = trimmed.split(Regex("\\s+"))
             if (parts.isEmpty()) return null
             val board = CharArray(64) { '.' }
             val ranks = parts[0].split('/')
@@ -684,9 +707,18 @@ class ChessPosition private constructor(
                     }
                 }
             }
-            val ep = if (parts.size >= 4 && parts[3] != "-") parseSquare(parts[3]) else -1
-            val half = if (parts.size >= 5) parts[4].toIntOrNull() ?: 0 else 0
-            val full = if (parts.size >= 6) (parts[5].toIntOrNull() ?: 1).coerceAtLeast(1) else 1
+            val rawEp = if (parts.size >= 4 && parts[3] != "-") parseSquare(parts[3]) else -1
+            val ep = if ((whiteToMove && rawEp in 40..47) || (!whiteToMove && rawEp in 16..23)) rawEp else -1
+            val half = if (parts.size >= 5) {
+                (parts[4].toIntOrNull() ?: 0).coerceIn(0, MAX_HALFMOVE_CLOCK)
+            } else {
+                0
+            }
+            val full = if (parts.size >= 6) {
+                (parts[5].toIntOrNull() ?: 1).coerceIn(1, MAX_FULLMOVE_NUMBER)
+            } else {
+                1
+            }
 
             return ChessPosition(board, whiteToMove, castle, ep, half, full)
         }
