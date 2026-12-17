@@ -1117,6 +1117,22 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             }
         }
 
+        // 4. Material conservation: an army can never exceed 16 pieces, and every officer beyond the
+        //    starting set must come from a promoted pawn. Fixes e.g. a Black Queen misread as a White
+        //    Bishop (17 vs 15 pieces) by relabeling the least-confident square to the missing class.
+        val materialFixes = repairArmyMaterialOverflow(repaired) { sq, ch -> distFor(sq, ch) }
+        for ((sq, ch) in materialFixes) {
+            repaired[sq] = ch
+            val bit = 1L shl sq
+            if (ch.isUpperCase()) {
+                adjWhiteBb = adjWhiteBb or bit
+                adjBlackBb = adjBlackBb and bit.inv()
+            } else {
+                adjBlackBb = adjBlackBb or bit
+                adjWhiteBb = adjWhiteBb and bit.inv()
+            }
+        }
+
         val finalFen = ChessPosition.fromFen("${boardArrayToFen(repaired)} w - - 0 1")?.boardFen() ?: boardFen
         return Triple(finalFen, adjWhiteBb, adjBlackBb)
     }
@@ -2324,6 +2340,103 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         const val INNER_SIG = SIG - 2 * SHIFT_PAD // 30
         const val INNER_DIM = 2 * INNER_SIG * INNER_SIG // 1800
         const val MAX_THEME_BANK = 12
+
+        private val START_COUNTS = mapOf('q' to 1, 'r' to 2, 'b' to 2, 'n' to 2, 'p' to 8)
+
+        private fun armyCounts(board: CharArray, white: Boolean): IntArray {
+            // [total, pawns, knights, bishops, rooks, queens]
+            val c = IntArray(6)
+            for (ch in board) {
+                if (ch == '.' || ch.isUpperCase() != white) continue
+                c[0]++
+                when (ch.lowercaseChar()) {
+                    'p' -> c[1]++
+                    'n' -> c[2]++
+                    'b' -> c[3]++
+                    'r' -> c[4]++
+                    'q' -> c[5]++
+                }
+            }
+            return c
+        }
+
+        private fun isArmyOverflow(c: IntArray): Boolean {
+            val excess = max(0, c[2] - 2) + max(0, c[3] - 2) + max(0, c[4] - 2) + max(0, c[5] - 1)
+            return c[0] > 16 || c[1] > 8 || c[1] + excess > 8
+        }
+
+        private fun countOf(c: IntArray, lower: Char): Int = when (lower) {
+            'p' -> c[1]
+            'n' -> c[2]
+            'b' -> c[3]
+            'r' -> c[4]
+            'q' -> c[5]
+            else -> 0
+        }
+
+        /**
+         * Returns square -> corrected label for boards whose piece material is physically impossible
+         * (army > 16 pieces, or pawns + promoted-officer excess > 8). Prefers relabeling the square with
+         * the smallest prototype-distance penalty into a class the receiving army is missing.
+         * Kings are never touched (handled by the King repair steps).
+         */
+        internal fun repairArmyMaterialOverflow(
+            board: CharArray,
+            costOf: (sq: Int, ch: Char) -> Float
+        ): Map<Int, Char> {
+            val work = board.copyOf()
+            val fixes = LinkedHashMap<Int, Char>()
+            repeat(6) {
+                val wc = armyCounts(work, true)
+                val bc = armyCounts(work, false)
+                val wOver = isArmyOverflow(wc)
+                val bOver = isArmyOverflow(bc)
+                if (wOver == bOver) return fixes // nothing to fix, or both broken (ambiguous)
+                val srcWhite = wOver
+                val dstCounts = if (srcWhite) bc else wc
+                val srcCounts = if (srcWhite) wc else bc
+                val canCross = dstCounts[0] < 16
+
+                var bestSq = -1
+                var bestCh = '.'
+                var bestScore = Float.MAX_VALUE
+                for (sq in 0 until 64) {
+                    val cur = work[sq]
+                    if (cur == '.' || cur.isUpperCase() != srcWhite || cur.lowercaseChar() == 'k') continue
+                    val curCost = costOf(sq, cur)
+                    val backRank = (sq shr 3) == 0 || (sq shr 3) == 7
+                    // Candidate target classes: cross-army (preferred) or same-army deficit relabel.
+                    val targets = ArrayList<Pair<Char, Boolean>>(10)
+                    for ((lower, start) in START_COUNTS) {
+                        if (lower == 'p' && backRank) continue
+                        if (canCross) {
+                            val dstCh = if (srcWhite) lower else lower.uppercaseChar()
+                            val missing = countOf(dstCounts, lower) < start
+                            targets.add(dstCh to missing)
+                        }
+                        if (srcCounts[0] <= 16 && lower != cur.lowercaseChar()) {
+                            val sameCh = if (srcWhite) lower.uppercaseChar() else lower
+                            val missing = countOf(srcCounts, lower) < start
+                            if (missing) targets.add(sameCh to true)
+                        }
+                    }
+                    for ((ch, missing) in targets) {
+                        val delta = costOf(sq, ch) - curCost
+                        // Strongly prefer classes the receiving army is actually missing.
+                        val score = delta + if (missing) 0f else 1000f
+                        if (score < bestScore) {
+                            bestScore = score
+                            bestSq = sq
+                            bestCh = ch
+                        }
+                    }
+                }
+                if (bestSq < 0) return fixes
+                work[bestSq] = bestCh
+                fixes[bestSq] = bestCh
+            }
+            return fixes
+        }
         private const val VALID_PROTO_CHARS = ".PNBRQKpnbrqk"
         private const val MAX_PROTO_CLASSES = 13
         private const val MAX_PROTOS_PER_CLASS = 4

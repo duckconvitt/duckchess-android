@@ -1126,6 +1126,8 @@ class GameStateTracker {
         turnAmbiguous: Boolean = false
     ): Boolean {
         val observed = ChessPosition.fromFen("$boardFen w - - 0 1") ?: return false
+        // Never adopt a physically impossible board (e.g. 17 White pieces / 3 Bishops with 8 Pawns)
+        if (!observed.isPlausiblePieceCounts()) return false
         val castleStr = ChessPosition.inferHomeCastlingFen(observed.board)
         val totalPieces = java.lang.Long.bitCount(observed.occupiedBitboard)
         val estimatedFullmove = if (boardFen == ChessPosition.STARTING_BOARD_FEN) {

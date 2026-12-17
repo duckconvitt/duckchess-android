@@ -133,6 +133,9 @@ class ChessPosition private constructor(
         if (wk != 1 || bk != 1 || wp > 8 || bp > 8 || wTotal > 16 || bTotal > 16) {
             return false
         }
+        // Promotion feasibility: every officer beyond the starting set must come from a promoted pawn.
+        if (wp + promotedOfficerExcess(rawBoard, white = true) > 8) return false
+        if (bp + promotedOfficerExcess(rawBoard, white = false) > 8) return false
         val kingChebyshevDist = maxOf(
             abs((wkSq shr 3) - (bkSq shr 3)),
             abs((wkSq and 7) - (bkSq and 7))
@@ -629,6 +632,24 @@ class ChessPosition private constructor(
         private const val MAX_FEN_LENGTH = 160
         private const val MAX_HALFMOVE_CLOCK = 1_000
         private const val MAX_FULLMOVE_NUMBER = 10_000
+
+        /** Officers beyond the starting set (2N, 2B, 2R, 1Q) that must have come from promoted pawns. */
+        internal fun promotedOfficerExcess(board: CharArray, white: Boolean): Int {
+            var n = 0
+            var b = 0
+            var r = 0
+            var q = 0
+            for (ch in board) {
+                if (ch == '.' || ch.isUpperCase() != white) continue
+                when (ch.lowercaseChar()) {
+                    'n' -> n++
+                    'b' -> b++
+                    'r' -> r++
+                    'q' -> q++
+                }
+            }
+            return maxOf(0, n - 2) + maxOf(0, b - 2) + maxOf(0, r - 2) + maxOf(0, q - 1)
+        }
 
         private val KNIGHT_DELTAS = arrayOf(
             intArrayOf(-2, -1), intArrayOf(-2, 1),

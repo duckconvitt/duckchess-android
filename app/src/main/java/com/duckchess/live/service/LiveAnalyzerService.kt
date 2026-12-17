@@ -1049,11 +1049,17 @@ class LiveAnalyzerService : Service(), SettingsListener {
     }
 
     private fun resetLiveTrackingCache(clearEvaluatedThumb: Boolean = true) {
-        prevFrameThumb?.fill(0)
+        // prevFrameThumb and lastEvaluatedThumb frequently alias the SAME IntArray (both assigned from curThumb).
+        // Only zero an array when no surviving reference still needs it as the change-detection baseline.
+        val prevThumb = prevFrameThumb
+        val evalThumb = lastEvaluatedThumb
         prevFrameThumb = null
         if (clearEvaluatedThumb) {
-            lastEvaluatedThumb?.fill(0)
             lastEvaluatedThumb = null
+            prevThumb?.fill(0)
+            if (evalThumb !== prevThumb) evalThumb?.fill(0)
+        } else if (prevThumb != null && prevThumb !== evalThumb) {
+            prevThumb.fill(0)
         }
         holdingPieceSinceMs = 0L
         premoveQueuedSinceMs = 0L
