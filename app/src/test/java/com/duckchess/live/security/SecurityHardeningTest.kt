@@ -1,6 +1,8 @@
 package com.duckchess.live.security
 
+import android.content.SharedPreferences
 import com.duckchess.live.chess.ChessPosition
+import com.duckchess.live.config.SettingsStore
 import com.duckchess.live.engine.MoveQualityClassifier
 import com.duckchess.live.model.EngineLine
 import com.duckchess.live.model.EvalScore
@@ -182,8 +184,9 @@ class SecurityHardeningTest {
             )
         )
 
-        // Official OAuth providers are permitted in main frame so login never bounces out to external Chess.com APK,
-        // while spoofing lookalikes like accounts.google.com.evil.tld are strictly rejected!
+        // RFC 8252 [HIGH-07]: Official external OAuth providers are detected accurately, forbidden from
+        // rendering inside Embedded WebView, and routed to Chrome Custom Tabs (CustomTabsIntent),
+        // while first-party Chess.com / Lichess login stays allowed inside the hardened WebView!
         val oauthProviders = listOf(
             "https://accounts.google.com/o/oauth2/v2/auth?client_id=123",
             "https://accounts.google.com.vn/signin/v2/identifier",
@@ -195,11 +198,31 @@ class SecurityHardeningTest {
         )
         for (oauthUrl in oauthProviders) {
             assertTrue(UrlSecurityValidator.isExternalOAuthProviderUrl(oauthUrl))
-            assertTrue(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(oauthUrl, approvedCustomHost = null))
+            assertFalse(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(oauthUrl, approvedCustomHost = null))
+            assertEquals(
+                UrlSecurityValidator.MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB,
+                UrlSecurityValidator.decideMainFrameNavigation(oauthUrl, approvedCustomHost = null)
+            )
             assertTrue(UrlSecurityValidator.isSensitiveAuthUrl(oauthUrl))
         }
         assertFalse(UrlSecurityValidator.isExternalOAuthProviderUrl("https://accounts.google.com.evil.tld/oauth"))
         assertFalse(UrlSecurityValidator.isExternalOAuthProviderUrl("https://accounts.google.evil.com/oauth"))
+
+        val firstPartyLoginUrls = listOf(
+            "https://www.chess.com/login",
+            "https://www.chess.com/vi/login",
+            "https://lichess.org/login",
+            "https://lichess.org/account/twofactor"
+        )
+        for (loginUrl in firstPartyLoginUrls) {
+            assertFalse(UrlSecurityValidator.isExternalOAuthProviderUrl(loginUrl))
+            assertTrue(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(loginUrl, approvedCustomHost = null))
+            assertEquals(
+                UrlSecurityValidator.MainFrameNavigationAction.ALLOW_IN_WEBVIEW,
+                UrlSecurityValidator.decideMainFrameNavigation(loginUrl, approvedCustomHost = null)
+            )
+            assertTrue(UrlSecurityValidator.requiresPendingOAuthCookiePurge(loginUrl))
+        }
 
         // Toolbar domain label MUST preserve the trailing registrable domain (eTLD+1), never left-truncating to "accounts.google.…"
         val realGoogleLabel = UrlSecurityValidator.formatVisibleDomainLabel("accounts.google.com", maxLen = 22)
@@ -215,12 +238,20 @@ class SecurityHardeningTest {
         val setSidUrl = "https://accounts.youtube.com/accounts/SetSID?ssdc=1&sidt=$longToken&continue=https%3A%2F%2Faccounts.google.com%2Fsignin%2Foauth%2Fconsent%3Fstate%3D[abc|def]"
         assertTrue(UrlSecurityValidator.isAllowedWebViewRequestUrl(setSidUrl))
         assertTrue(UrlSecurityValidator.isExternalOAuthProviderUrl(setSidUrl))
-        assertTrue(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(setSidUrl, approvedCustomHost = null))
+        assertFalse(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(setSidUrl, approvedCustomHost = null))
+        assertEquals(
+            UrlSecurityValidator.MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB,
+            UrlSecurityValidator.decideMainFrameNavigation(setSidUrl, approvedCustomHost = null)
+        )
         assertTrue(UrlSecurityValidator.isSensitiveAuthUrl(setSidUrl))
 
         val gdsUrl = "https://gds.google.com/web/chip?hl=en&continue=https%3A%2F%2Faccounts.google.com%2F"
         assertTrue(UrlSecurityValidator.isExternalOAuthProviderUrl(gdsUrl))
-        assertTrue(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(gdsUrl, approvedCustomHost = null))
+        assertFalse(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(gdsUrl, approvedCustomHost = null))
+        assertEquals(
+            UrlSecurityValidator.MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB,
+            UrlSecurityValidator.decideMainFrameNavigation(gdsUrl, approvedCustomHost = null)
+        )
 
         // Subresources needed by Google BotGuard & chess web apps
         assertTrue(UrlSecurityValidator.isAllowedWebViewSubresourceUrl("blob:https://accounts.google.com/550e8400-e29b-41d4-a716-446655440000"))
@@ -319,5 +350,231 @@ class SecurityHardeningTest {
         // With overflow clamping, loss > 100cp properly rejects the losing d2d4 blunder and keeps only e2e4.
         assertEquals(1, suggestions.size)
         assertEquals("e2e4", suggestions[0].move)
+    }
+
+    @Test
+    fun `HIGH-07 resolveCompliantWebViewUserAgent never strips wv marker per RFC 8252`() {
+        val rawWebViewUa =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A.240205.004; wv) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/124.0.6367.82 Mobile Safari/537.36"
+        val resolved = UrlSecurityValidator.resolveCompliantWebViewUserAgent(rawWebViewUa)
+        assertEquals(rawWebViewUa, resolved)
+        assertTrue("WebView '; wv' marker must remain intact for RFC 8252 compliance", resolved!!.contains("; wv"))
+        assertNull(UrlSecurityValidator.resolveCompliantWebViewUserAgent(null))
+        assertNull(UrlSecurityValidator.resolveCompliantWebViewUserAgent("   "))
+    }
+
+    @Test
+    fun `HIGH-07 regional Google OAuth domains are recognized extracted and offloaded to Custom Tabs`() {
+        val regionalOAuthUrls = listOf(
+            "https://accounts.google.com.vn/v3/signin/identifier?hl=vi",
+            "https://accounts.google.vn/o/oauth2/v2/auth?client_id=abc",
+            "https://accounts.google.co.jp/signin/v2/challenge/totp",
+            "https://accounts.google.co.uk/o/oauth2/auth",
+            "https://accounts.google.com.sg/accounts/SetSID",
+            "https://accounts.google.de/v3/signin/confirmidentifier",
+            "https://accounts.google.pl/o/oauth2/v2/auth"
+        )
+        for (url in regionalOAuthUrls) {
+            assertTrue("Expected regional Google OAuth URL to be recognized: $url", UrlSecurityValidator.isExternalOAuthProviderUrl(url))
+            // Even if user somehow approved that host as custom host, Embedded WebView must never load external OAuth
+            assertFalse(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(url, approvedCustomHost = "accounts.google.com.vn"))
+            assertEquals(
+                UrlSecurityValidator.MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB,
+                UrlSecurityValidator.decideMainFrameNavigation(url, approvedCustomHost = "accounts.google.com.vn")
+            )
+            assertTrue(UrlSecurityValidator.requiresPendingOAuthCookiePurge(url))
+        }
+
+        // Dynamic extraction from primary URL and URL-encoded continue/redirect params
+        val nestedContinueUrl =
+            "https://www.chess.com/callback/auth?continue=https%3A%2F%2Faccounts.google.com.vn%2Fv3%2Fsignin&fallback=https://accounts.google.ch/o/oauth2"
+        val extracted = UrlSecurityValidator.extractExternalOAuthHosts(nestedContinueUrl)
+        assertTrue(extracted.contains("accounts.google.com.vn"))
+        assertTrue(extracted.contains("accounts.google.ch"))
+        assertFalse("First-party chess.com must never be extracted as an external OAuth purge host", extracted.contains("www.chess.com"))
+
+        // Spoofed / non-Google TLDs must be rejected
+        assertFalse(UrlSecurityValidator.isOfficialRegionalGoogleAccountsHost("accounts.google.com.evil.tld"))
+        assertFalse(UrlSecurityValidator.isOfficialRegionalGoogleAccountsHost("accounts.google.evil.com"))
+        assertFalse(UrlSecurityValidator.isOfficialRegionalGoogleAccountsHost("accounts.google.xyz"))
+        assertTrue(UrlSecurityValidator.extractExternalOAuthHosts("https://accounts.google.com.evil.tld/oauth").isEmpty())
+    }
+
+    @Test
+    fun `HIGH-07 WebSessionCleaner expires regional and dynamic OAuth cookies across all subpaths and flushes`() {
+        val expectedSubpaths = listOf("/", "/signin", "/o", "/o/oauth2", "/accounts", "/auth", "/v3/signin")
+        assertEquals(expectedSubpaths, WebSessionCleaner.OAUTH_COOKIE_SUBPATHS)
+
+        val targets = WebSessionCleaner.resolveOAuthPurgeTargets(
+            listOf("https://accounts.google.ch/v3/signin/identifier")
+        )
+        val targetMap = targets.associateBy { it.host }
+        assertTrue(targetMap.containsKey("accounts.google.com"))
+        assertTrue(targetMap["accounts.google.com"]!!.domains.contains(".google.com"))
+        assertTrue(targetMap.containsKey("accounts.google.com.vn"))
+        assertTrue(targetMap["accounts.google.com.vn"]!!.domains.contains(".google.com.vn"))
+        assertTrue(targetMap.containsKey("accounts.youtube.com"))
+        assertTrue(targetMap.containsKey("myaccount.google.com"))
+        assertTrue(targetMap.containsKey("appleid.apple.com"))
+        assertTrue(targetMap["appleid.apple.com"]!!.domains.contains(".apple.com"))
+        assertTrue(targetMap.containsKey("accounts.google.ch"))
+        assertTrue(targetMap["accounts.google.ch"]!!.domains.contains(".google.ch"))
+
+        // Simulate sub-path-scoped master SSO cookies that root getCookie("https://host/") would miss!
+        val subPathCookies = mapOf(
+            "https://accounts.google.com.vn/signin" to "GAPS=1:vn_secret; __Host-GAPS=1:host_secret",
+            "https://accounts.google.ch/v3/signin" to "LSID=ch_master_sso",
+            "https://appleid.apple.com/auth" to "myacinfo=apple_master_sso",
+            "https://www.chess.com/" to "PHPSESSID=keep_first_party_chess_session"
+        )
+        val recordedSetCookies = mutableListOf<Pair<String, String>>()
+        var flushCount = 0
+
+        val fakeOps = object : WebSessionCleaner.CookieOperations {
+            override fun getCookie(url: String): String? = subPathCookies[url]
+            override fun setCookie(url: String, value: String) {
+                recordedSetCookies.add(url to value)
+            }
+            override fun flush() {
+                flushCount++
+            }
+        }
+
+        WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly(
+            extraUrlsOrHosts = listOf("https://accounts.google.ch/v3/signin/identifier"),
+            cookieOps = fakeOps
+        )
+
+        assertEquals("CookieManager.flush() must be invoked immediately after expiring SSO cookies", 1, flushCount)
+
+        // Verify every sub-path received both host-only and regional Domain=.google.com.vn expiration headers
+        for (subPath in expectedSubpaths) {
+            assertTrue(
+                "Missing host-only expiration on accounts.google.com.vn$subPath",
+                recordedSetCookies.any { (url, hdr) ->
+                    url == "https://accounts.google.com.vn$subPath" &&
+                        hdr == "GAPS=; Path=$subPath; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure"
+                }
+            )
+            assertTrue(
+                "Missing .google.com.vn domain expiration on accounts.google.com.vn$subPath",
+                recordedSetCookies.any { (url, hdr) ->
+                    url == "https://accounts.google.com.vn$subPath" &&
+                        hdr == "GAPS=; Domain=.google.com.vn; Path=$subPath; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure"
+                }
+            )
+            assertTrue(
+                "Missing dynamic .google.ch domain expiration on accounts.google.ch$subPath",
+                recordedSetCookies.any { (url, hdr) ->
+                    url == "https://accounts.google.ch$subPath" &&
+                        hdr == "LSID=; Domain=.google.ch; Path=$subPath; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure"
+                }
+            )
+            assertTrue(
+                "Missing .apple.com domain expiration on appleid.apple.com$subPath",
+                recordedSetCookies.any { (url, hdr) ->
+                    url == "https://appleid.apple.com$subPath" &&
+                        hdr == "myacinfo=; Domain=.apple.com; Path=$subPath; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure"
+                }
+            )
+        }
+
+        // First-party Chess.com / Lichess cookies must NEVER be touched by purgeExternalOAuthProviderCookiesOnly
+        assertFalse(
+            "First-party chess.com cookies must remain untouched",
+            recordedSetCookies.any { (url, hdr) -> url.contains("chess.com") || hdr.contains("chess.com") }
+        )
+    }
+
+    @Test
+    fun `HIGH-07 SettingsStore persists pendingOAuthCookiePurge across simulated 2FA process death`() {
+        val backingPrefs = InMemorySharedPreferences()
+        val storeBeforeKill = SettingsStore(backingPrefs)
+        assertFalse(storeBeforeKill.isPendingOAuthCookiePurge())
+        assertTrue(storeBeforeKill.getPendingOAuthHosts().isEmpty())
+
+        // Verify /login, /oauth, /auth, /callback all trigger requiresPendingOAuthCookiePurge
+        val triggerRoutes = listOf(
+            "https://www.chess.com/login",
+            "https://www.chess.com/oauth/google",
+            "https://www.chess.com/auth/apple",
+            "https://www.chess.com/callback/google",
+            "https://lichess.org/callback"
+        )
+        for (route in triggerRoutes) {
+            assertTrue("Expected auth route to require pending purge flag: $route", UrlSecurityValidator.requiresPendingOAuthCookiePurge(route))
+        }
+        assertFalse(UrlSecurityValidator.requiresPendingOAuthCookiePurge("https://www.chess.com/play/online"))
+
+        // User enters login & regional Google OAuth, then switches to 2FA Authenticator app and OS kills process
+        storeBeforeKill.markPendingOAuthCookiePurge("https://www.chess.com/login")
+        storeBeforeKill.markPendingOAuthCookiePurge("https://accounts.google.com.vn/v3/signin/identifier")
+        storeBeforeKill.markPendingOAuthCookiePurge("https://accounts.google.co.th/o/oauth2/v2/auth")
+        assertTrue(storeBeforeKill.isPendingOAuthCookiePurge())
+
+        // Cold restart: new SettingsStore instance reads persisted SharedPreferences state
+        val storeAfterRestart = SettingsStore(backingPrefs)
+        assertTrue("pendingOAuthCookiePurge must survive process restart", storeAfterRestart.isPendingOAuthCookiePurge())
+        assertEquals(
+            setOf("accounts.google.com.vn", "accounts.google.co.th"),
+            storeAfterRestart.getPendingOAuthHosts()
+        )
+
+        // After onCreate/onResume executes purgeExternalOAuthProviderCookiesOnly, flag & host list clear cleanly
+        storeAfterRestart.clearPendingOAuthCookiePurge()
+        assertFalse(storeAfterRestart.isPendingOAuthCookiePurge())
+        assertTrue(storeAfterRestart.getPendingOAuthHosts().isEmpty())
+
+        val storeVerifyCleared = SettingsStore(backingPrefs)
+        assertFalse(storeVerifyCleared.isPendingOAuthCookiePurge())
+        assertTrue(storeVerifyCleared.getPendingOAuthHosts().isEmpty())
+    }
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? = (data[key] as? String) ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(key: String?, defValue: Int): Int = (data[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (data[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (data[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = (data[key] as? Boolean) ?: defValue
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = EditorImpl()
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+
+        private inner class EditorImpl : SharedPreferences.Editor {
+            private val staged = LinkedHashMap<String, Any?>()
+            private val removals = HashSet<String>()
+            private var clearAll = false
+
+            override fun putString(key: String, value: String?): SharedPreferences.Editor = apply { staged[key] = value }
+            override fun putStringSet(key: String, values: MutableSet<String>?): SharedPreferences.Editor =
+                apply { staged[key] = values?.toSet() }
+            override fun putInt(key: String, value: Int): SharedPreferences.Editor = apply { staged[key] = value }
+            override fun putLong(key: String, value: Long): SharedPreferences.Editor = apply { staged[key] = value }
+            override fun putFloat(key: String, value: Float): SharedPreferences.Editor = apply { staged[key] = value }
+            override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor = apply { staged[key] = value }
+            override fun remove(key: String): SharedPreferences.Editor = apply { removals.add(key) }
+            override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) data.clear()
+                for (k in removals) data.remove(k)
+                for ((k, v) in staged) {
+                    if (v == null) data.remove(k) else data[k] = v
+                }
+            }
+        }
     }
 }

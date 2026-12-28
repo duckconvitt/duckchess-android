@@ -119,6 +119,11 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
 
     override fun onResume() {
         super.onResume()
+        if (settingsStore.isPendingOAuthCookiePurge()) {
+            val pendingHosts = settingsStore.getPendingOAuthHosts()
+            WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly(pendingHosts)
+            settingsStore.clearPendingOAuthCookiePurge()
+        }
         LiveStateRepository.setMainActivityVisible(true)
         syncControlsFromSettings()
         onStateChanged(LiveStateRepository.current)

@@ -12,13 +12,19 @@ interface SettingsListener {
     fun onSettingsChanged(settings: LiveSettings)
 }
 
-class SettingsStore private constructor(context: Context) {
-    private val prefs: SharedPreferences =
+class SettingsStore internal constructor(private val prefs: SharedPreferences) {
+    private constructor(context: Context) : this(
         context.applicationContext.getSharedPreferences("duckchess_live_prefs", Context.MODE_PRIVATE)
+    )
+
     private val listeners = CopyOnWriteArrayList<SettingsListener>()
 
     @Volatile
     var settings: LiveSettings = load()
+        private set
+
+    @Volatile
+    var pendingOAuthCookiePurge: Boolean = prefs.getBoolean(KEY_PENDING_OAUTH_COOKIE_PURGE, false)
         private set
 
     private fun load(): LiveSettings {
@@ -71,6 +77,52 @@ class SettingsStore private constructor(context: Context) {
         listeners.remove(listener)
     }
 
+    fun isPendingOAuthCookiePurge(): Boolean {
+        return pendingOAuthCookiePurge || prefs.getBoolean(KEY_PENDING_OAUTH_COOKIE_PURGE, false)
+    }
+
+    fun getPendingOAuthHosts(): Set<String> {
+        val stored = prefs.getStringSet(KEY_PENDING_OAUTH_HOSTS, emptySet()) ?: emptySet()
+        return stored.toSet()
+    }
+
+    @Synchronized
+    fun markPendingOAuthCookiePurge(triggerUrlOrHost: String? = null) {
+        val extractedHosts = UrlSecurityValidator.extractExternalOAuthHosts(triggerUrlOrHost)
+        val existingHosts = getPendingOAuthHosts()
+        val mergedHosts = if (extractedHosts.isEmpty()) {
+            existingHosts
+        } else {
+            (existingHosts + extractedHosts).take(MAX_STORED_OAUTH_HOSTS).toSet()
+        }
+        val persistedFlag = prefs.getBoolean(KEY_PENDING_OAUTH_COOKIE_PURGE, false)
+        val flagChanged = !pendingOAuthCookiePurge || !persistedFlag
+        val hostsChanged = mergedHosts != existingHosts
+        pendingOAuthCookiePurge = true
+        if (flagChanged || hostsChanged) {
+            val editor = prefs.edit()
+                .putBoolean(KEY_PENDING_OAUTH_COOKIE_PURGE, true)
+            if (mergedHosts.isNotEmpty()) {
+                editor.putStringSet(KEY_PENDING_OAUTH_HOSTS, HashSet(mergedHosts))
+            }
+            // Synchronous commit on state transition ensures sudden process kill during 2FA switch preserves flag
+            editor.commit()
+        }
+    }
+
+    @Synchronized
+    fun clearPendingOAuthCookiePurge() {
+        val hadFlag = pendingOAuthCookiePurge || prefs.getBoolean(KEY_PENDING_OAUTH_COOKIE_PURGE, false)
+        val hadHosts = !prefs.getStringSet(KEY_PENDING_OAUTH_HOSTS, null).isNullOrEmpty()
+        pendingOAuthCookiePurge = false
+        if (hadFlag || hadHosts) {
+            prefs.edit()
+                .putBoolean(KEY_PENDING_OAUTH_COOKIE_PURGE, false)
+                .remove(KEY_PENDING_OAUTH_HOSTS)
+                .commit()
+        }
+    }
+
     companion object {
         private const val KEY_ELO = "analysis_elo"
         private const val KEY_MOVETIME_MS = "analysis_movetime_ms"
@@ -81,6 +133,9 @@ class SettingsStore private constructor(context: Context) {
         private const val KEY_SHOW_ARROWS = "display_show_arrows"
         private const val KEY_SHOW_EVAL_BAR = "display_show_eval_bar"
         private const val KEY_IN_APP_URL = "in_app_chess_url"
+        private const val KEY_PENDING_OAUTH_COOKIE_PURGE = "pending_oauth_cookie_purge"
+        private const val KEY_PENDING_OAUTH_HOSTS = "pending_oauth_hosts"
+        private const val MAX_STORED_OAUTH_HOSTS = 24
         private const val DEFAULT_IN_APP_URL = "https://www.chess.com/play/online"
         const val THEME_BANK_FILENAME = "theme_bank_v1.json"
 

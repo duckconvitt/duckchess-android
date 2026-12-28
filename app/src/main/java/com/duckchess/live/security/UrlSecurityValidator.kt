@@ -29,6 +29,24 @@ object UrlSecurityValidator {
         Regex("^/duckconvitt/duckchess-android/releases/download/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\.apk$")
     private val GITHUB_TAG_PATH_REGEX =
         Regex("^/duckconvitt/duckchess-android/releases/tag/[A-Za-z0-9._-]+$")
+    private val REGIONAL_GOOGLE_ACCOUNTS_TOKEN_REGEX =
+        Regex("(?<![a-z0-9.-])(accounts\\.google\\.[a-z]{2,3}(?:\\.[a-z]{2})?)(?![a-z0-9.-])", RegexOption.IGNORE_CASE)
+
+    enum class MainFrameNavigationAction {
+        ALLOW_IN_WEBVIEW,
+        OPEN_IN_CUSTOM_TAB,
+        BLOCK
+    }
+
+    /**
+     * RFC 8252 (OAuth 2.0 for Native Apps) compliance:
+     * Preserves Android WebView's native User-Agent string untouched (never stripping "; wv"),
+     * ensuring Google / Apple / social OAuth providers are never tricked into embedded WebView auth.
+     */
+    fun resolveCompliantWebViewUserAgent(defaultUserAgent: String?): String? {
+        if (defaultUserAgent.isNullOrBlank()) return null
+        return defaultUserAgent
+    }
 
     private val TRUSTED_OAUTH_EXACT_OR_SUFFIX_HOSTS = listOf(
         "accounts.google.com",
@@ -262,24 +280,82 @@ object UrlSecurityValidator {
         return false
     }
 
-    private fun isOfficialRegionalGoogleAccountsHost(host: String): Boolean {
+    fun isOfficialRegionalGoogleAccountsHost(rawHost: String?): Boolean {
+        if (rawHost.isNullOrBlank()) return false
+        val host = normalizePublicHostname(rawHost) ?: return false
         if (!host.startsWith("accounts.google.")) return false
         val parts = host.split('.')
-        return (parts.size == 3 && parts[0] == "accounts" && parts[1] == "google" && parts[2].length in 2..3) ||
+        return (parts.size == 3 && parts[0] == "accounts" && parts[1] == "google" &&
+            (parts[2] == "com" || parts[2] == "cat" || parts[2].length == 2)) ||
             (parts.size == 4 && parts[0] == "accounts" && parts[1] == "google" &&
-                (parts[2] == "com" || parts[2] == "co") && parts[3].length == 2)
+                (parts[2] == "com" || parts[2] == "co" || parts[2] == "off") && parts[3].length == 2)
     }
 
     /**
-     * Whitelists main-frame WebView navigations strictly to:
-     * 1. Official Chess.com (`chess.com`, `*.chess.com`)
-     * 2. Official Lichess (`lichess.org`, `*.lichess.org`)
-     * 3. Official OAuth identity providers (`accounts.google.com`, `accounts.youtube.com`, `appleid.apple.com`, etc.)
-     * 4. The single custom chess hostname explicitly typed & approved by the user (`approvedCustomHost`)
+     * Dynamically extracts official external OAuth provider hostnames (including regional
+     * `accounts.google.<tld>` variants embedded in primary URLs or `continue=`/`redirect_uri=` params)
+     * while strictly excluding first-party chess domains and spoofing lookalikes (`accounts.google.com.evil.tld`).
+     */
+    fun extractExternalOAuthHosts(rawUrlOrHost: String?): Set<String> {
+        if (rawUrlOrHost.isNullOrBlank()) return emptySet()
+        val trimmed = rawUrlOrHost.trim()
+        if (trimmed.length > MAX_WEBVIEW_URL_LENGTH || containsAsciiControlChars(trimmed)) return emptySet()
+
+        val result = linkedSetOf<String>()
+
+        if (!trimmed.contains("://") && !trimmed.contains('/') && !trimmed.contains('?') && !trimmed.contains('#')) {
+            val bareHost = normalizePublicHostname(trimmed)
+            if (bareHost != null &&
+                (isOfficialRegionalGoogleAccountsHost(bareHost) || isExternalOAuthProviderUrl("https://$bareHost/"))
+            ) {
+                result.add(bareHost)
+            }
+            return result
+        }
+
+        val httpsCandidate = when {
+            trimmed.startsWith("https://", ignoreCase = true) -> "https://" + trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
+            else -> trimmed
+        }
+        val parsed = parseHttpsUrlParts(httpsCandidate)
+        if (parsed != null && isExternalOAuthProviderUrl("https://${parsed.cleanAuthority}${parsed.normalizedRawPath}")) {
+            result.add(parsed.asciiHost)
+        }
+
+        val scanSources = listOf(trimmed, safePercentDecode(trimmed))
+        for (source in scanSources) {
+            for (match in REGIONAL_GOOGLE_ACCOUNTS_TOKEN_REGEX.findAll(source)) {
+                val candidateHost = normalizePublicHostname(match.groupValues[1]) ?: continue
+                if (isOfficialRegionalGoogleAccountsHost(candidateHost)) {
+                    result.add(candidateHost)
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Returns true whenever a navigation enters a `/login`, `/oauth`, `/auth`, `/callback`, 2FA,
+     * or external OAuth provider flow so `pendingOAuthCookiePurge` is persisted to SharedPreferences immediately.
+     */
+    fun requiresPendingOAuthCookiePurge(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        return isExternalOAuthProviderUrl(rawUrl) || isSensitiveAuthUrl(rawUrl)
+    }
+
+    /**
+     * Whitelists main-frame Embedded WebView navigations strictly to:
+     * 1. Official Chess.com (`chess.com`, `*.chess.com`) including first-party Chess.com login
+     * 2. Official Lichess (`lichess.org`, `*.lichess.org`) including first-party Lichess login
+     * 3. The single custom chess hostname explicitly typed & approved by the user (`approvedCustomHost`)
+     *
+     * External OAuth identity providers (`accounts.google.<tld>`, `appleid.apple.com`, `facebook.com/dialog/oauth`, etc.)
+     * return FALSE here so they are routed to Chrome Custom Tabs (`CustomTabsIntent`) per RFC 8252.
      */
     fun isAllowedInAppMainFrameNavigation(rawUrl: String?, approvedCustomHost: String?): Boolean {
         if (!isAllowedWebViewRequestUrl(rawUrl, allowAboutBlank = false)) return false
-        if (isExternalOAuthProviderUrl(rawUrl)) return true
+        if (isExternalOAuthProviderUrl(rawUrl)) return false
         val kind = classifySiteOrigin(rawUrl)
         return when (kind) {
             is SiteOriginKind.ChessCom, is SiteOriginKind.Lichess -> true
@@ -290,6 +366,30 @@ object UrlSecurityValidator {
                 kind.host == normalizedApproved || kind.host.endsWith(".$normalizedApproved")
             }
             is SiteOriginKind.Invalid -> false
+        }
+    }
+
+    /**
+     * Determines whether a main-frame or popup navigation should render inside the hardened WebView,
+     * open externally in Chrome Custom Tabs (`CustomTabsIntent`), or be blocked outright.
+     */
+    fun decideMainFrameNavigation(
+        rawUrl: String?,
+        approvedCustomHost: String?
+    ): MainFrameNavigationAction {
+        if (!isAllowedWebViewRequestUrl(rawUrl, allowAboutBlank = false)) {
+            return MainFrameNavigationAction.BLOCK
+        }
+        if (isExternalOAuthProviderUrl(rawUrl)) {
+            return MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB
+        }
+        if (isAllowedInAppMainFrameNavigation(rawUrl, approvedCustomHost)) {
+            return MainFrameNavigationAction.ALLOW_IN_WEBVIEW
+        }
+        return if (sanitizeUserChessUrl(rawUrl) != null) {
+            MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB
+        } else {
+            MainFrameNavigationAction.BLOCK
         }
     }
 
@@ -397,6 +497,11 @@ object UrlSecurityValidator {
                     seg.startsWith("login") ||
                     seg.startsWith("signin") ||
                     seg.startsWith("oauth") ||
+                    seg.startsWith("auth-") ||
+                    seg.startsWith("auth_") ||
+                    seg.startsWith("callback") ||
+                    seg.endsWith("-callback") ||
+                    seg.endsWith("_callback") ||
                     seg.contains("password") ||
                     seg.contains("passwd") ||
                     seg.contains("twofactor") ||

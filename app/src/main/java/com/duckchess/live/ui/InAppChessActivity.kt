@@ -262,6 +262,11 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
         // while in-process chessWebView.draw(canvas) continues working normally.
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         settingsStore = SettingsStore.get(this)
+        if (settingsStore.isPendingOAuthCookiePurge()) {
+            val pendingHosts = settingsStore.getPendingOAuthHosts()
+            WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly(pendingHosts)
+            settingsStore.clearPendingOAuthCookiePurge()
+        }
 
         // Stop external overlay service if active so two HUDs/engines never overlap
         if (LiveAnalyzerService.isRunning()) {
@@ -325,6 +330,15 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
                 scrubInAppCaptureMemory(releaseBitmap = false)
             }
         }
+        if (settingsStore.isPendingOAuthCookiePurge()) {
+            val pendingHosts = settingsStore.getPendingOAuthHosts()
+            WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly(pendingHosts)
+            val currentUrl = if (!webViewDestroyed && this::chessWebView.isInitialized) chessWebView.url else null
+            if (!UrlSecurityValidator.requiresPendingOAuthCookiePurge(currentUrl)) {
+                sawExternalOAuthInSession = false
+                settingsStore.clearPendingOAuthCookiePurge()
+            }
+        }
         LiveStateRepository.update {
             it.copy(
                 inAppModeActive = true,
@@ -342,6 +356,9 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
         activityResumed = false
         mainHandler.removeCallbacks(captureTickRunnable)
         scrubInAppCaptureMemory(releaseBitmap = false)
+        if (settingsStore.isPendingOAuthCookiePurge() || sawExternalOAuthInSession) {
+            WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly(settingsStore.getPendingOAuthHosts())
+        }
         try {
             CookieManager.getInstance().flush()
         } catch (_: Throwable) {
@@ -356,6 +373,16 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
         activityResumed = false
         engineReqGen.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
+        if (this::settingsStore.isInitialized &&
+            (settingsStore.isPendingOAuthCookiePurge() || sawExternalOAuthInSession)
+        ) {
+            val pendingHosts = settingsStore.getPendingOAuthHosts()
+            WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly(pendingHosts)
+            if (isFinishing) {
+                sawExternalOAuthInSession = false
+                settingsStore.clearPendingOAuthCookiePurge()
+            }
+        }
         LiveStateRepository.removeThemeClearListener(themeClearListener)
         settingsStore.removeListener(this)
         scrubInAppCaptureMemory(releaseBitmap = true)
@@ -713,12 +740,12 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
             useWideViewPort = true
             loadWithOverviewMode = true
             setSupportMultipleWindows(true)
-            // Strip "; wv" marker so Google / Apple OAuth completes inside InAppChessActivity
-            // without jumping out to Chrome / external Chess.com APK; master SSO cookies on
-            // accounts.google.com / appleid.apple.com are auto-purged right after login completes.
-            val rawUa = userAgentString ?: ""
-            if (rawUa.contains("; wv")) {
-                userAgentString = rawUa.replace("; wv", "")
+            // RFC 8252 compliance: preserve Android WebView's default User-Agent (retaining "; wv")
+            // and offload external Google / Apple / social OAuth providers to Chrome Custom Tabs.
+            UrlSecurityValidator.resolveCompliantWebViewUserAgent(userAgentString)?.let { compliantUa ->
+                if (userAgentString != compliantUa) {
+                    userAgentString = compliantUa
+                }
             }
         }
 
@@ -750,23 +777,53 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
                     (isUserGesture && (UrlSecurityValidator.classifySiteOrigin(currentUrl) !is UrlSecurityValidator.SiteOriginKind.Invalid))
                 if (!allowPopup) return false
 
-                // Route allowed popup/target=_blank navigations cleanly inside the same hardened WebView
+                // Route popup/target=_blank navigations: external OAuth providers open in Chrome Custom Tabs,
+                // while allowed first-party chess navigations load inside chessWebView.
+                val popupHandled = AtomicBoolean(false)
                 val tempWebView = WebView(this@InAppChessActivity).apply {
                     settings.javaScriptEnabled = false
                     webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(popupView: WebView?, req: WebResourceRequest?): Boolean {
-                            val targetUri = req?.url ?: return true
-                            val targetUrl = targetUri.toString()
-                            if (UrlSecurityValidator.isAllowedInAppMainFrameNavigation(targetUrl, approvedCustomHost)) {
-                                if (UrlSecurityValidator.isExternalOAuthProviderUrl(targetUrl)) {
-                                    setOAuthThirdPartyCookiesEnabled(true)
-                                }
-                                this@InAppChessActivity.chessWebView.loadUrl(targetUrl)
-                            } else if (UrlSecurityValidator.sanitizeUserChessUrl(targetUrl) != null) {
-                                openExternalUrlInCustomTab(targetUri)
+                        private fun routeAndClosePopup(popupView: WebView?, rawTargetUrl: String?) {
+                            if (!popupHandled.compareAndSet(false, true)) return
+                            val candidateUrl = if (rawTargetUrl?.startsWith("http://", ignoreCase = true) == true) {
+                                UrlSecurityValidator.upgradeMainFrameHttpToHttps(rawTargetUrl)
+                            } else {
+                                rawTargetUrl
                             }
-                            popupView?.destroy()
+                            if (!candidateUrl.isNullOrBlank()) {
+                                when (UrlSecurityValidator.decideMainFrameNavigation(candidateUrl, approvedCustomHost)) {
+                                    UrlSecurityValidator.MainFrameNavigationAction.ALLOW_IN_WEBVIEW -> {
+                                        if (UrlSecurityValidator.requiresPendingOAuthCookiePurge(candidateUrl)) {
+                                            markPendingOAuthCookiePurge(candidateUrl)
+                                        }
+                                        this@InAppChessActivity.chessWebView.loadUrl(candidateUrl)
+                                    }
+                                    UrlSecurityValidator.MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB -> {
+                                        if (UrlSecurityValidator.isExternalOAuthProviderUrl(candidateUrl)) {
+                                            handleExternalOAuthRedirect(Uri.parse(candidateUrl), candidateUrl)
+                                        } else {
+                                            openExternalUrlInCustomTab(Uri.parse(candidateUrl))
+                                        }
+                                    }
+                                    UrlSecurityValidator.MainFrameNavigationAction.BLOCK -> Unit
+                                }
+                            }
+                            try {
+                                popupView?.stopLoading()
+                                popupView?.destroy()
+                            } catch (_: Throwable) {
+                            }
+                        }
+
+                        override fun shouldOverrideUrlLoading(popupView: WebView?, req: WebResourceRequest?): Boolean {
+                            routeAndClosePopup(popupView, req?.url?.toString())
                             return true
+                        }
+
+                        override fun onPageStarted(popupView: WebView?, url: String?, favicon: Bitmap?) {
+                            if (!url.isNullOrBlank() && !url.equals("about:blank", ignoreCase = true)) {
+                                routeAndClosePopup(popupView, url)
+                            }
                         }
                     }
                 }
@@ -854,14 +911,18 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
                 if (scheme == "https") {
                     val targetUrl = uri.toString()
                     if (req.isForMainFrame) {
+                        if (UrlSecurityValidator.isExternalOAuthProviderUrl(targetUrl)) {
+                            handleExternalOAuthRedirect(uri, targetUrl)
+                            return true
+                        }
                         if (!UrlSecurityValidator.isAllowedInAppMainFrameNavigation(targetUrl, approvedCustomHost)) {
                             if (UrlSecurityValidator.sanitizeUserChessUrl(targetUrl) != null) {
                                 openExternalUrlInCustomTab(uri)
                             }
                             return true
                         }
-                        if (UrlSecurityValidator.isExternalOAuthProviderUrl(targetUrl)) {
-                            setOAuthThirdPartyCookiesEnabled(true)
+                        if (UrlSecurityValidator.requiresPendingOAuthCookiePurge(targetUrl)) {
+                            markPendingOAuthCookiePurge(targetUrl)
                         }
                         if (isSensitiveAuthState(targetUrl)) {
                             clearOverlayForAuthScreen()
@@ -870,16 +931,21 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
                         refreshTopSitePills(targetUrl)
                         return false
                     }
-                    // Subframe navigation: allow only valid public HTTPS hosts (blocks .local, localhost, private IPs)
+                    // Subframe navigation: block external OAuth provider iframes in Embedded WebView and require valid public HTTPS
+                    if (UrlSecurityValidator.isExternalOAuthProviderUrl(targetUrl)) {
+                        return true
+                    }
                     return !UrlSecurityValidator.isAllowedWebViewRequestUrl(targetUrl)
                 }
                 if (scheme == "http") {
                     if (req.isForMainFrame) {
                         val upgraded = UrlSecurityValidator.upgradeMainFrameHttpToHttps(uri.toString())
                         if (upgraded != null) {
-                            if (UrlSecurityValidator.isAllowedInAppMainFrameNavigation(upgraded, approvedCustomHost)) {
-                                if (UrlSecurityValidator.isExternalOAuthProviderUrl(upgraded)) {
-                                    setOAuthThirdPartyCookiesEnabled(true)
+                            if (UrlSecurityValidator.isExternalOAuthProviderUrl(upgraded)) {
+                                handleExternalOAuthRedirect(Uri.parse(upgraded), upgraded)
+                            } else if (UrlSecurityValidator.isAllowedInAppMainFrameNavigation(upgraded, approvedCustomHost)) {
+                                if (UrlSecurityValidator.requiresPendingOAuthCookiePurge(upgraded)) {
+                                    markPendingOAuthCookiePurge(upgraded)
                                 }
                                 view?.loadUrl(upgraded)
                             } else {
@@ -918,10 +984,15 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (!url.isNullOrBlank() && UrlSecurityValidator.isExternalOAuthProviderUrl(url)) {
+                    view?.stopLoading()
+                    handleExternalOAuthRedirect(Uri.parse(url), url)
+                    return
+                }
                 mainFrameLoadFailed = false
                 errorBanner.visibility = View.GONE
-                if (UrlSecurityValidator.isExternalOAuthProviderUrl(url)) {
-                    setOAuthThirdPartyCookiesEnabled(true)
+                if (UrlSecurityValidator.requiresPendingOAuthCookiePurge(url)) {
+                    markPendingOAuthCookiePurge(url)
                 }
                 if (!UrlSecurityValidator.isSensitiveAuthUrl(url)) {
                     isPasswordInputFocused = false
@@ -968,8 +1039,13 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
-                if (UrlSecurityValidator.isExternalOAuthProviderUrl(url)) {
-                    setOAuthThirdPartyCookiesEnabled(true)
+                if (UrlSecurityValidator.requiresPendingOAuthCookiePurge(url)) {
+                    markPendingOAuthCookiePurge(url)
+                } else if (!url.isNullOrBlank() &&
+                    UrlSecurityValidator.isAllowedInAppMainFrameNavigation(url, approvedCustomHost) &&
+                    !UrlSecurityValidator.isSensitiveAuthUrl(url)
+                ) {
+                    completePendingOAuthCookiePurgeOnGameplayArrival()
                 }
                 releasePasswordLatchIfNavigatedToGameplay(url)
                 if (isSensitiveAuthState(url)) {
@@ -987,14 +1063,13 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                if (UrlSecurityValidator.requiresPendingOAuthCookiePurge(url)) {
+                    markPendingOAuthCookiePurge(url)
+                }
                 releasePasswordLatchIfNavigatedToGameplay(url)
                 if (isSensitiveAuthState(url)) {
                     clearOverlayForAuthScreen()
                     scrubInAppCaptureMemory(releaseBitmap = false)
-                }
-                try {
-                    CookieManager.getInstance().flush()
-                } catch (_: Throwable) {
                 }
                 if (!mainFrameLoadFailed && !url.isNullOrBlank() && url.startsWith("https://", ignoreCase = true)) {
                     errorBanner.visibility = View.GONE
@@ -1011,15 +1086,15 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
                                 settingsStore.update { it.copy(inAppChessUrl = safePersisted) }
                             }
                         }
-                        // Once OAuth returns cleanly to the logged-in chess site, disable 3P cookies again
-                        // and purge master SSO cookies (accounts.google.com, appleid.apple.com, etc.)!
-                        if (sawExternalOAuthInSession) {
-                            setOAuthThirdPartyCookiesEnabled(false)
-                            mainHandler.postDelayed({
-                                WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly()
-                            }, 1200L)
-                        }
+                        completePendingOAuthCookiePurgeOnGameplayArrival()
                     }
+                }
+                if (settingsStore.isPendingOAuthCookiePurge() || sawExternalOAuthInSession) {
+                    WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly(settingsStore.getPendingOAuthHosts())
+                }
+                try {
+                    CookieManager.getInstance().flush()
+                } catch (_: Throwable) {
                 }
                 settledBaseline = null
                 pendingSync = true
@@ -1078,7 +1153,11 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
 
         val originKind = UrlSecurityValidator.classifySiteOrigin(sanitized.loadableUrl)
         if (UrlSecurityValidator.isExternalOAuthProviderUrl(sanitized.loadableUrl)) {
-            setOAuthThirdPartyCookiesEnabled(true)
+            handleExternalOAuthRedirect(Uri.parse(sanitized.loadableUrl), sanitized.loadableUrl)
+            if (chessWebView.url.isNullOrBlank()) {
+                chessWebView.loadUrl(URL_CHESS_COM)
+            }
+            return
         } else if (originKind is UrlSecurityValidator.SiteOriginKind.Custom) {
             if (isExplicitUserInput) {
                 approvedCustomHost = originKind.host
@@ -1095,6 +1174,9 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
         passwordCooldownUntilElapsedMs = 0L
         passwordLatchedOriginPath = null
         pendingPersistSafeUrl = sanitized.persistedSafeUrl
+        if (UrlSecurityValidator.requiresPendingOAuthCookiePurge(sanitized.loadableUrl)) {
+            markPendingOAuthCookiePurge(sanitized.loadableUrl)
+        }
         if (UrlSecurityValidator.isSensitiveAuthUrl(sanitized.loadableUrl)) {
             scrubInAppCaptureMemory(releaseBitmap = false)
         }
@@ -1117,14 +1199,44 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
         try {
             CustomTabsIntent.Builder()
                 .setShowTitle(true)
+                .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                .setUrlBarHidingEnabled(false)
                 .build()
                 .launchUrl(this, uri)
         } catch (_: Throwable) {
             try {
-                startActivity(Intent(Intent.ACTION_VIEW, uri))
+                startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                })
             } catch (_: Throwable) {
             }
         }
+    }
+
+    private fun markPendingOAuthCookiePurge(triggerUrl: String?) {
+        sawExternalOAuthInSession = true
+        setOAuthThirdPartyCookiesEnabled(false)
+        settingsStore.markPendingOAuthCookiePurge(triggerUrl)
+    }
+
+    private fun handleExternalOAuthRedirect(uri: Uri, rawUrl: String) {
+        markPendingOAuthCookiePurge(rawUrl)
+        clearOverlayForAuthScreen()
+        scrubInAppCaptureMemory(releaseBitmap = false)
+        WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly(settingsStore.getPendingOAuthHosts())
+        openExternalUrlInCustomTab(uri)
+    }
+
+    private fun completePendingOAuthCookiePurgeOnGameplayArrival() {
+        if (!settingsStore.isPendingOAuthCookiePurge() && !sawExternalOAuthInSession) return
+        val hostsSnapshot = settingsStore.getPendingOAuthHosts()
+        setOAuthThirdPartyCookiesEnabled(false)
+        sawExternalOAuthInSession = false
+        WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly(hostsSnapshot)
+        settingsStore.clearPendingOAuthCookiePurge()
+        mainHandler.postDelayed({
+            WebSessionCleaner.purgeExternalOAuthProviderCookiesOnly(hostsSnapshot)
+        }, 1200L)
     }
 
     private fun openCustomUrlDialog() {
@@ -1282,10 +1394,12 @@ class InAppChessActivity : AppCompatActivity(), SettingsListener {
     }
 
     private fun setOAuthThirdPartyCookiesEnabled(enabled: Boolean) {
-        sawExternalOAuthInSession = enabled
+        if (!enabled) {
+            sawExternalOAuthInSession = false
+        }
         if (!this::chessWebView.isInitialized || webViewDestroyed) return
         try {
-            CookieManager.getInstance().setAcceptThirdPartyCookies(chessWebView, enabled)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(chessWebView, false)
         } catch (_: Throwable) {
         }
     }

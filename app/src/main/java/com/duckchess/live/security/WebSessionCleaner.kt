@@ -41,55 +41,194 @@ object WebSessionCleaner {
             "return Promise.all(tasks).then(function(){return true;});" +
             "}catch(e){return false;}})();"
 
-    private val OAUTH_ORIGINS_TO_PURGE = listOf(
-        "https://accounts.google.com" to ".google.com",
-        "https://myaccount.google.com" to ".google.com",
-        "https://gds.google.com" to ".google.com",
-        "https://consent.google.com" to ".google.com",
-        "https://accounts.youtube.com" to ".youtube.com",
-        "https://www.youtube.com" to ".youtube.com",
-        "https://appleid.apple.com" to ".apple.com",
-        "https://idmsa.apple.com" to ".apple.com",
-        "https://www.facebook.com" to ".facebook.com",
-        "https://m.facebook.com" to ".facebook.com",
-        "https://login.microsoftonline.com" to ".microsoftonline.com",
-        "https://login.live.com" to ".live.com",
-        "https://discord.com" to ".discord.com",
-        "https://id.twitch.tv" to ".twitch.tv"
+    const val COOKIE_EXPIRE_DIRECTIVES = "Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure"
+
+    val OAUTH_COOKIE_SUBPATHS: List<String> = listOf(
+        "/",
+        "/signin",
+        "/o",
+        "/o/oauth2",
+        "/accounts",
+        "/auth",
+        "/v3/signin"
+    )
+
+    data class OAuthPurgeTarget(
+        val host: String,
+        val origin: String,
+        val domains: List<String>
+    )
+
+    data class CookiePurgeInstruction(
+        val url: String,
+        val setCookieHeader: String
+    )
+
+    interface CookieOperations {
+        fun getCookie(url: String): String?
+        fun setCookie(url: String, value: String)
+        fun flush()
+    }
+
+    private object SystemCookieOperations : CookieOperations {
+        override fun getCookie(url: String): String? = CookieManager.getInstance().getCookie(url)
+        override fun setCookie(url: String, value: String) = CookieManager.getInstance().setCookie(url, value)
+        override fun flush() = CookieManager.getInstance().flush()
+    }
+
+    private fun target(host: String, parentDomain: String): OAuthPurgeTarget =
+        OAuthPurgeTarget(
+            host = host,
+            origin = "https://$host",
+            domains = listOf(host, parentDomain).distinct()
+        )
+
+    private val DEFAULT_OAUTH_TARGETS: List<OAuthPurgeTarget> = listOf(
+        target("accounts.google.com", ".google.com"),
+        target("accounts.google.com.vn", ".google.com.vn"),
+        target("accounts.google.vn", ".google.vn"),
+        target("myaccount.google.com", ".google.com"),
+        target("gds.google.com", ".google.com"),
+        target("consent.google.com", ".google.com"),
+        target("accounts.google.co.jp", ".google.co.jp"),
+        target("accounts.google.co.kr", ".google.co.kr"),
+        target("accounts.google.co.uk", ".google.co.uk"),
+        target("accounts.google.co.in", ".google.co.in"),
+        target("accounts.google.co.id", ".google.co.id"),
+        target("accounts.google.co.th", ".google.co.th"),
+        target("accounts.google.com.sg", ".google.com.sg"),
+        target("accounts.google.com.tw", ".google.com.tw"),
+        target("accounts.google.com.hk", ".google.com.hk"),
+        target("accounts.google.com.au", ".google.com.au"),
+        target("accounts.google.com.br", ".google.com.br"),
+        target("accounts.google.de", ".google.de"),
+        target("accounts.google.fr", ".google.fr"),
+        target("accounts.youtube.com", ".youtube.com"),
+        target("www.youtube.com", ".youtube.com"),
+        target("appleid.apple.com", ".apple.com"),
+        target("idmsa.apple.com", ".apple.com"),
+        target("www.facebook.com", ".facebook.com"),
+        target("m.facebook.com", ".facebook.com"),
+        target("login.microsoftonline.com", ".microsoftonline.com"),
+        target("login.live.com", ".live.com"),
+        target("discord.com", ".discord.com"),
+        target("id.twitch.tv", ".twitch.tv"),
+        target("github.com", ".github.com")
     )
 
     /**
+     * Merges built-in global/regional OAuth targets with any dynamically observed `accounts.google.<tld>`
+     * or external OAuth provider hosts extracted from runtime URLs.
+     */
+    fun resolveOAuthPurgeTargets(extraUrlsOrHosts: Collection<String> = emptyList()): List<OAuthPurgeTarget> {
+        val byHost = LinkedHashMap<String, OAuthPurgeTarget>(DEFAULT_OAUTH_TARGETS.size + 4)
+        for (item in DEFAULT_OAUTH_TARGETS) {
+            byHost[item.host] = item
+        }
+        for (raw in extraUrlsOrHosts) {
+            val extractedHosts = UrlSecurityValidator.extractExternalOAuthHosts(raw)
+            for (host in extractedHosts) {
+                if (byHost.containsKey(host)) continue
+                val parentDomain = when {
+                    UrlSecurityValidator.isOfficialRegionalGoogleAccountsHost(host) ->
+                        host.removePrefix("accounts") // e.g. "accounts.google.pl" -> ".google.pl"
+                    host.count { it == '.' } >= 2 ->
+                        "." + host.substringAfter('.')
+                    else ->
+                        ".$host"
+                }
+                byHost[host] = target(host, parentDomain)
+            }
+        }
+        return byHost.values.toList()
+    }
+
+    fun parseCookieNames(cookieHeader: String?): Set<String> {
+        if (cookieHeader.isNullOrBlank()) return emptySet()
+        val names = linkedSetOf<String>()
+        for (pair in cookieHeader.split(';')) {
+            val eqIdx = pair.indexOf('=')
+            val name = (if (eqIdx >= 0) pair.substring(0, eqIdx) else pair).trim()
+            if (name.isNotEmpty()) {
+                names.add(name)
+            }
+        }
+        return names
+    }
+
+    /**
+     * Builds full overwrite/expiration Set-Cookie headers across all OAuth sub-paths
+     * (`"/"`, `"/signin"`, `"/o"`, `"/o/oauth2"`, `"/accounts"`, `"/auth"`, `"/v3/signin"`)
+     * for both host-only cookies and domain-scoped cookies (`accounts.google.*`, `.google.*`, `.apple.com`, etc.).
+     */
+    fun buildCookieExpirationInstructions(
+        target: OAuthPurgeTarget,
+        cookieNames: Collection<String>
+    ): List<CookiePurgeInstruction> {
+        if (cookieNames.isEmpty()) return emptyList()
+        val instructions = ArrayList<CookiePurgeInstruction>(
+            cookieNames.size * OAUTH_COOKIE_SUBPATHS.size * (1 + target.domains.size)
+        )
+        for (rawName in cookieNames) {
+            val name = rawName.trim()
+            if (name.isEmpty()) continue
+            for (subPath in OAUTH_COOKIE_SUBPATHS) {
+                val url = "${target.origin}$subPath"
+                // 1. Host-only cookie overwrite (also covers __Host-* and __Secure-* host-locked cookies)
+                instructions.add(
+                    CookiePurgeInstruction(
+                        url = url,
+                        setCookieHeader = "$name=; Path=$subPath; $COOKIE_EXPIRE_DIRECTIVES"
+                    )
+                )
+                // 2. Explicit Domain= cookie overwrites (e.g. accounts.google.com.vn & .google.com.vn)
+                for (domain in target.domains) {
+                    instructions.add(
+                        CookiePurgeInstruction(
+                            url = url,
+                            setCookieHeader = "$name=; Domain=$domain; Path=$subPath; $COOKIE_EXPIRE_DIRECTIVES"
+                        )
+                    )
+                }
+            }
+        }
+        return instructions
+    }
+
+    fun purgeExternalOAuthProviderCookiesOnly(triggerUrlOrHost: String?) {
+        val extras = if (triggerUrlOrHost.isNullOrBlank()) emptyList() else listOf(triggerUrlOrHost)
+        purgeExternalOAuthProviderCookiesOnly(extras, null)
+    }
+
+    /**
      * Immediately expires and flushes master third-party SSO / OAuth provider cookies
-     * (`accounts.google.com`, `appleid.apple.com`, `facebook.com`, `login.microsoftonline.com`, etc.)
-     * once an OAuth redirect finishes and lands back on Chess.com / Lichess!
+     * (`accounts.google.com`, `accounts.google.com.vn` / `accounts.google.<tld>`, `appleid.apple.com`,
+     * `facebook.com`, `login.microsoftonline.com`, etc.) across all OAuth sub-paths!
      * Preserves 100% of first-party Chess.com / Lichess session cookies while preventing master
      * Google/Apple SSO cookies from lingering at rest in `app_webview/Default/Cookies`.
      */
-    fun purgeExternalOAuthProviderCookiesOnly() {
+    fun purgeExternalOAuthProviderCookiesOnly(
+        extraUrlsOrHosts: Collection<String> = emptyList(),
+        cookieOps: CookieOperations? = null
+    ) {
         try {
-            val cm = CookieManager.getInstance()
-            var modified = false
-            for ((origin, parentDomain) in OAUTH_ORIGINS_TO_PURGE) {
-                val cookieHeader = cm.getCookie(origin) ?: continue
-                val pairs = cookieHeader.split(';')
-                for (pair in pairs) {
-                    val eqIdx = pair.indexOf('=')
-                    val name = (if (eqIdx >= 0) pair.substring(0, eqIdx) else pair).trim()
-                    if (name.isEmpty()) continue
-                    cm.setCookie(
-                        origin,
-                        "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/; Secure"
-                    )
-                    cm.setCookie(
-                        origin,
-                        "$name=; Domain=$parentDomain; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/; Secure"
-                    )
-                    modified = true
+            val ops = cookieOps ?: SystemCookieOperations
+            val targets = resolveOAuthPurgeTargets(extraUrlsOrHosts)
+            for (target in targets) {
+                val discoveredNames = linkedSetOf<String>()
+                for (subPath in OAUTH_COOKIE_SUBPATHS) {
+                    val header = ops.getCookie("${target.origin}$subPath")
+                    if (!header.isNullOrBlank()) {
+                        discoveredNames.addAll(parseCookieNames(header))
+                    }
+                }
+                if (discoveredNames.isEmpty()) continue
+                val instructions = buildCookieExpirationInstructions(target, discoveredNames)
+                for (inst in instructions) {
+                    ops.setCookie(inst.url, inst.setCookieHeader)
                 }
             }
-            if (modified) {
-                cm.flush()
-            }
+            ops.flush()
         } catch (_: Throwable) {
         }
     }
@@ -152,8 +291,9 @@ object WebSessionCleaner {
                     }
                 }
 
-                // 5. Reset persisted URL in SettingsStore to clean default
+                // 5. Reset persisted URL & pending OAuth purge state in SettingsStore to clean default
                 try {
+                    settingsStore.clearPendingOAuthCookiePurge()
                     settingsStore.update { it.copy(inAppChessUrl = UrlSecurityValidator.DEFAULT_SAFE_CHESS_URL) }
                 } catch (_: Throwable) {
                 }
