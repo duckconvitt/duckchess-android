@@ -62,6 +62,10 @@ class WebViewStockfishEngine(private val context: Context) {
     @Volatile
     private var bootFailures = 0
 
+    @Volatile
+    var isNnueWasm: Boolean = false
+        private set
+
     val isReady: Boolean
         get() = started && webView != null && !isDestroyed.get()
 
@@ -183,10 +187,11 @@ class WebViewStockfishEngine(private val context: Context) {
                 return false
             }
 
-            // Stage 3: Configure Hash and wait for readyok (3000ms)
-            sendCommand("setoption name Hash value 16")
+            // Stage 3: Configure Hash (32 MB for Stockfish 19 NNUE WASM, 16 MB for ASM.js fallback) and wait for readyok (3500ms)
+            val hashMb = if (isNnueWasm) 32 else 16
+            sendCommand("setoption name Hash value $hashMb")
             sendCommand("isready")
-            val readyDeadline = System.currentTimeMillis() + 3000L
+            val readyDeadline = System.currentTimeMillis() + 3500L
             var gotReadyOk = false
             while (System.currentTimeMillis() < readyDeadline && !isDestroyed.get()) {
                 val waitMs = (readyDeadline - System.currentTimeMillis()).coerceIn(1L, 250L)
@@ -296,7 +301,12 @@ class WebViewStockfishEngine(private val context: Context) {
         }
         wv.settings.apply {
             javaScriptEnabled = true
-            blockNetworkLoads = true
+            // IMPORTANT: Do NOT set blockNetworkLoads = true! Android Chromium blocks intercepted https://
+            // Virtual-Host asset loads (`https://$ENGINE_HOST/...`) with ERR_CACHE_MISS/ERR_ACCESS_DENIED when
+            // blockNetworkLoads is true, silently killing Stockfish WASM and dropping to 3-ply FallbackTacticalEngine.
+            // True air-gapping is enforced strictly by shouldInterceptRequest (403 Forbidden for all non-ALLOWED_PATHS),
+            // shouldOverrideUrlLoading (true), and STRICT_RESPONSE_HEADERS Content-Security-Policy (`default-src 'none'`).
+            blockNetworkLoads = false
             blockNetworkImage = true
             loadsImagesAutomatically = false
             domStorageEnabled = false
@@ -327,6 +337,12 @@ class WebViewStockfishEngine(private val context: Context) {
             fun onBooted(token: String?) {
                 if (!verifyBridgeToken(token, expectedTokenBytes, sessionDestroyed, expectedGen)) return
                 enqueueEvent(EngineEvent.Booted)
+            }
+
+            @JavascriptInterface
+            fun onEngineTier(token: String?, tier: String?) {
+                if (!verifyBridgeToken(token, expectedTokenBytes, sessionDestroyed, expectedGen)) return
+                isNnueWasm = tier == "sf19-nnue"
             }
 
             @JavascriptInterface

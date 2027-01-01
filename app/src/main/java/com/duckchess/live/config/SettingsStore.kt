@@ -41,6 +41,8 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) {
             arrowOpacityPercent = prefs.getInt(KEY_ARROW_OPACITY, 88).coerceIn(20, 100),
             showOverlayArrows = prefs.getBoolean(KEY_SHOW_ARROWS, true),
             showOverlayEvalBar = prefs.getBoolean(KEY_SHOW_EVAL_BAR, true),
+            showOverlayPremove = prefs.getBoolean(KEY_SHOW_PREMOVE, true),
+            soundEnabled = prefs.getBoolean(KEY_SOUND_ENABLED, true),
             inAppChessUrl = safeUrl
         )
     }
@@ -60,12 +62,29 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) {
             .putInt(KEY_ARROW_OPACITY, next.arrowOpacityPercent)
             .putBoolean(KEY_SHOW_ARROWS, next.showOverlayArrows)
             .putBoolean(KEY_SHOW_EVAL_BAR, next.showOverlayEvalBar)
+            .putBoolean(KEY_SHOW_PREMOVE, next.showOverlayPremove)
+            .putBoolean(KEY_SOUND_ENABLED, next.soundEnabled)
             .putString(KEY_IN_APP_URL, safePersistedUrl)
             .apply()
         for (l in listeners) {
             l.onSettingsChanged(next)
         }
         return next
+    }
+
+    fun getSolvedPuzzleIds(): Set<String> {
+        val stored = prefs.getStringSet(KEY_TACTICS_SOLVED_IDS, emptySet()) ?: emptySet()
+        return stored.toSet()
+    }
+
+    @Synchronized
+    fun markPuzzleSolved(puzzleId: String): Set<String> {
+        if (puzzleId.isBlank()) return getSolvedPuzzleIds()
+        val updated = HashSet(getSolvedPuzzleIds())
+        if (updated.add(puzzleId)) {
+            prefs.edit().putStringSet(KEY_TACTICS_SOLVED_IDS, updated).apply()
+        }
+        return updated
     }
 
     fun addListener(listener: SettingsListener) {
@@ -132,6 +151,9 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) {
         private const val KEY_ARROW_OPACITY = "display_arrow_opacity"
         private const val KEY_SHOW_ARROWS = "display_show_arrows"
         private const val KEY_SHOW_EVAL_BAR = "display_show_eval_bar"
+        private const val KEY_SHOW_PREMOVE = "display_show_premove"
+        private const val KEY_SOUND_ENABLED = "app_sound_enabled"
+        private const val KEY_TACTICS_SOLVED_IDS = "tactics_solved_ids"
         private const val KEY_IN_APP_URL = "in_app_chess_url"
         private const val KEY_PENDING_OAUTH_COOKIE_PURGE = "pending_oauth_cookie_purge"
         private const val KEY_PENDING_OAUTH_HOSTS = "pending_oauth_hosts"

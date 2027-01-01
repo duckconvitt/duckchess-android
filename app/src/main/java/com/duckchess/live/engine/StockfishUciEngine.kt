@@ -78,6 +78,8 @@ class StockfishUciEngine(private val context: Context) {
     private var nativeFailed = false
     private var configuredElo: Int? = Int.MIN_VALUE
     private var configuredWasmSkill: Int = -1
+    private var configuredWasmLimitStrength: Boolean? = null
+    private var configuredWasmUciElo: Int = -1
     private var pendingNativeBestMoves: Int = 0
     private var pendingWasmBestMoves: Int = 0
     private var consecutiveWasmTimeouts: Int = 0
@@ -162,6 +164,8 @@ class StockfishUciEngine(private val context: Context) {
         if (wasmEngine.ensureStarted()) {
             if (!wasReady) {
                 configuredWasmSkill = -1
+                configuredWasmLimitStrength = null
+                configuredWasmUciElo = -1
                 pendingWasmBestMoves = 0
                 consecutiveWasmTimeouts = 0
             }
@@ -175,6 +179,8 @@ class StockfishUciEngine(private val context: Context) {
                 if (fatalError || consecutiveWasmTimeouts >= 2) {
                     consecutiveWasmTimeouts = 0
                     configuredWasmSkill = -1
+                    configuredWasmLimitStrength = null
+                    configuredWasmUciElo = -1
                     pendingWasmBestMoves = 0
                     wasmEngine.destroy()
                 }
@@ -502,25 +508,52 @@ class StockfishUciEngine(private val context: Context) {
             wasmEngine.clearPendingEvents()
         }
 
-        // stockfish.wasm supports Skill Level (0..20), NOT UCI_LimitStrength / UCI_Elo
-        val targetSkill = if (elo == null) {
-            20
+        if (wasmEngine.isNnueWasm) {
+            // Stockfish 19 NNUE (`nn-61e7af4bb97d`):
+            // - ELO == null ("3200 - Tối đa") or >= 2500: unlock 100% unthrottled NNUE strength (UCI_LimitStrength=false, Skill Level=20)
+            // - 1320 <= ELO < 2500: native Stockfish 19 UCI_LimitStrength=true + UCI_Elo
+            val useLimitStrength = elo != null && elo < 2500
+            val targetUciElo = if (useLimitStrength) (elo ?: 2450).coerceIn(1320, 2490) else -1
+            if (useLimitStrength != configuredWasmLimitStrength) {
+                wasmEngine.sendCommand("setoption name UCI_LimitStrength value ${if (useLimitStrength) "true" else "false"}")
+                configuredWasmLimitStrength = useLimitStrength
+            }
+            if (useLimitStrength && targetUciElo != configuredWasmUciElo) {
+                wasmEngine.sendCommand("setoption name UCI_Elo value $targetUciElo")
+                configuredWasmUciElo = targetUciElo
+            }
+            if (configuredWasmSkill != 20) {
+                wasmEngine.sendCommand("setoption name Skill Level value 20")
+                configuredWasmSkill = 20
+            }
         } else {
-            (((elo.coerceIn(1320, 3190) - 1320) * 19) / (3190 - 1320)).coerceIn(0, 19)
-        }
-        if (targetSkill != configuredWasmSkill) {
-            wasmEngine.sendCommand("setoption name Skill Level value $targetSkill")
-            configuredWasmSkill = targetSkill
+            // ASM.js legacy fallback supports Skill Level (0..20)
+            val targetSkill = if (elo == null || elo >= 2500) {
+                20
+            } else {
+                (((elo.coerceIn(1320, 2500) - 1320) * 19) / (2500 - 1320)).coerceIn(0, 19)
+            }
+            if (targetSkill != configuredWasmSkill) {
+                wasmEngine.sendCommand("setoption name Skill Level value $targetSkill")
+                configuredWasmSkill = targetSkill
+            }
         }
 
-        val searchPv = if (multipv >= 1 && legalCount >= 2) {
-            max(2, multipv).coerceIn(1, min(MAX_MULTIPV, legalCount))
-        } else {
-            multipv.coerceIn(1, min(MAX_MULTIPV, legalCount))
+        // Single-thread WASM Stockfish optimization:
+        // - FAST preset (<= 260ms) or single-line probes (multipv == 1): searchPv = 1 (100% CPU on best move)
+        // - NORMAL/SLOW presets: cap WASM MultiPV at 2 (sufficient for PV1-vs-PV2 Brilliant !! detection while saving 33%+ branching)
+        val searchPv = when {
+            legalCount <= 1 || multipv <= 1 || movetimeMs <= 260 -> 1
+            else -> min(2, legalCount)
         }
         wasmEngine.sendCommand("setoption name MultiPV value $searchPv")
         wasmEngine.sendCommand("position fen ${pos.toFen()}")
-        val clampedMovetime = movetimeMs.coerceIn(80, 30_000)
+        val effectiveWasmMovetime = when {
+            elo == null && multipv >= 2 && movetimeMs in 261..849 -> max(movetimeMs, 640)
+            elo == null && multipv >= 2 && movetimeMs >= 850 -> max(movetimeMs, 1450)
+            else -> movetimeMs
+        }
+        val clampedMovetime = effectiveWasmMovetime.coerceIn(80, 30_000)
         wasmSearchActive = true
         var sentStop = false
         try {

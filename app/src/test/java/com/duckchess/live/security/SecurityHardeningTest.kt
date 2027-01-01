@@ -1,12 +1,14 @@
 package com.duckchess.live.security
 
 import android.content.SharedPreferences
+import android.view.MotionEvent
 import com.duckchess.live.chess.ChessPosition
 import com.duckchess.live.config.SettingsStore
 import com.duckchess.live.engine.MoveQualityClassifier
 import com.duckchess.live.model.EngineLine
 import com.duckchess.live.model.EvalScore
 import com.duckchess.live.model.EvalType
+import com.duckchess.live.ui.InAppChessActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -184,9 +186,9 @@ class SecurityHardeningTest {
             )
         )
 
-        // RFC 8252 [HIGH-07]: Official external OAuth providers are detected accurately, forbidden from
-        // rendering inside Embedded WebView, and routed to Chrome Custom Tabs (CustomTabsIntent),
-        // while first-party Chess.com / Lichess login stays allowed inside the hardened WebView!
+        // Official external OAuth providers stay strictly inside InAppChessActivity's hardened WebView
+        // (preventing Chrome Custom Tabs -> com.chess Android App-Link hijacking & cookie jar split)
+        // while keeping sensitive-auth vision pause and post-login SSO cookie purge active!
         val oauthProviders = listOf(
             "https://accounts.google.com/o/oauth2/v2/auth?client_id=123",
             "https://accounts.google.com.vn/signin/v2/identifier",
@@ -198,9 +200,9 @@ class SecurityHardeningTest {
         )
         for (oauthUrl in oauthProviders) {
             assertTrue(UrlSecurityValidator.isExternalOAuthProviderUrl(oauthUrl))
-            assertFalse(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(oauthUrl, approvedCustomHost = null))
+            assertTrue(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(oauthUrl, approvedCustomHost = null))
             assertEquals(
-                UrlSecurityValidator.MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB,
+                UrlSecurityValidator.MainFrameNavigationAction.ALLOW_IN_WEBVIEW,
                 UrlSecurityValidator.decideMainFrameNavigation(oauthUrl, approvedCustomHost = null)
             )
             assertTrue(UrlSecurityValidator.isSensitiveAuthUrl(oauthUrl))
@@ -238,18 +240,18 @@ class SecurityHardeningTest {
         val setSidUrl = "https://accounts.youtube.com/accounts/SetSID?ssdc=1&sidt=$longToken&continue=https%3A%2F%2Faccounts.google.com%2Fsignin%2Foauth%2Fconsent%3Fstate%3D[abc|def]"
         assertTrue(UrlSecurityValidator.isAllowedWebViewRequestUrl(setSidUrl))
         assertTrue(UrlSecurityValidator.isExternalOAuthProviderUrl(setSidUrl))
-        assertFalse(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(setSidUrl, approvedCustomHost = null))
+        assertTrue(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(setSidUrl, approvedCustomHost = null))
         assertEquals(
-            UrlSecurityValidator.MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB,
+            UrlSecurityValidator.MainFrameNavigationAction.ALLOW_IN_WEBVIEW,
             UrlSecurityValidator.decideMainFrameNavigation(setSidUrl, approvedCustomHost = null)
         )
         assertTrue(UrlSecurityValidator.isSensitiveAuthUrl(setSidUrl))
 
         val gdsUrl = "https://gds.google.com/web/chip?hl=en&continue=https%3A%2F%2Faccounts.google.com%2F"
         assertTrue(UrlSecurityValidator.isExternalOAuthProviderUrl(gdsUrl))
-        assertFalse(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(gdsUrl, approvedCustomHost = null))
+        assertTrue(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(gdsUrl, approvedCustomHost = null))
         assertEquals(
-            UrlSecurityValidator.MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB,
+            UrlSecurityValidator.MainFrameNavigationAction.ALLOW_IN_WEBVIEW,
             UrlSecurityValidator.decideMainFrameNavigation(gdsUrl, approvedCustomHost = null)
         )
 
@@ -353,19 +355,21 @@ class SecurityHardeningTest {
     }
 
     @Test
-    fun `HIGH-07 resolveCompliantWebViewUserAgent never strips wv marker per RFC 8252`() {
+    fun `resolveCompliantWebViewUserAgent strips wv and Version markers for in-WebView Google OAuth`() {
         val rawWebViewUa =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A.240205.004; wv) " +
                 "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/124.0.6367.82 Mobile Safari/537.36"
         val resolved = UrlSecurityValidator.resolveCompliantWebViewUserAgent(rawWebViewUa)
-        assertEquals(rawWebViewUa, resolved)
-        assertTrue("WebView '; wv' marker must remain intact for RFC 8252 compliance", resolved!!.contains("; wv"))
+        assertNotNull(resolved)
+        assertFalse("WebView '; wv' marker must be stripped so Google OAuth stays in-app", resolved!!.contains("; wv"))
+        assertFalse("WebView 'Version/4.0' marker must be stripped", resolved.contains("Version/4.0"))
+        assertTrue("Chrome Mobile token must remain intact", resolved.contains("Chrome/124.0.6367.82 Mobile Safari/537.36"))
         assertNull(UrlSecurityValidator.resolveCompliantWebViewUserAgent(null))
         assertNull(UrlSecurityValidator.resolveCompliantWebViewUserAgent("   "))
     }
 
     @Test
-    fun `HIGH-07 regional Google OAuth domains are recognized extracted and offloaded to Custom Tabs`() {
+    fun `regional Google OAuth domains are recognized extracted and kept inside InAppChessActivity WebView`() {
         val regionalOAuthUrls = listOf(
             "https://accounts.google.com.vn/v3/signin/identifier?hl=vi",
             "https://accounts.google.vn/o/oauth2/v2/auth?client_id=abc",
@@ -377,11 +381,10 @@ class SecurityHardeningTest {
         )
         for (url in regionalOAuthUrls) {
             assertTrue("Expected regional Google OAuth URL to be recognized: $url", UrlSecurityValidator.isExternalOAuthProviderUrl(url))
-            // Even if user somehow approved that host as custom host, Embedded WebView must never load external OAuth
-            assertFalse(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(url, approvedCustomHost = "accounts.google.com.vn"))
+            assertTrue(UrlSecurityValidator.isAllowedInAppMainFrameNavigation(url, approvedCustomHost = null))
             assertEquals(
-                UrlSecurityValidator.MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB,
-                UrlSecurityValidator.decideMainFrameNavigation(url, approvedCustomHost = "accounts.google.com.vn")
+                UrlSecurityValidator.MainFrameNavigationAction.ALLOW_IN_WEBVIEW,
+                UrlSecurityValidator.decideMainFrameNavigation(url, approvedCustomHost = null)
             )
             assertTrue(UrlSecurityValidator.requiresPendingOAuthCookiePurge(url))
         }
@@ -529,6 +532,221 @@ class SecurityHardeningTest {
         val storeVerifyCleared = SettingsStore(backingPrefs)
         assertFalse(storeVerifyCleared.isPendingOAuthCookiePurge())
         assertTrue(storeVerifyCleared.getPendingOAuthHosts().isEmpty())
+    }
+
+    @Test
+    fun `HIGH-02 public multi-tenant auth0 is rejected as trusted OAuth while Google and Apple IdPs pass`() {
+        val untrustedMultiTenantUrls = listOf(
+            "https://evil.us.auth0.com/authorize?client_id=attacker",
+            "https://phish.eu.auth0.com/u/login",
+            "https://tenant.auth0.com/oauth/token"
+        )
+        for (url in untrustedMultiTenantUrls) {
+            assertFalse("Public multi-tenant Auth0 host must NOT be trusted OAuth: $url", UrlSecurityValidator.isExternalOAuthProviderUrl(url))
+            assertFalse("Unapproved Auth0 tenant must NOT load inside WebView main frame: $url", UrlSecurityValidator.isAllowedInAppMainFrameNavigation(url, approvedCustomHost = null))
+            assertEquals(
+                UrlSecurityValidator.MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB,
+                UrlSecurityValidator.decideMainFrameNavigation(url, approvedCustomHost = null)
+            )
+        }
+
+        // Official first-party IdPs continue working 100% inside InAppChessActivity WebView
+        assertTrue(UrlSecurityValidator.isExternalOAuthProviderUrl("https://accounts.google.com/o/oauth2/v2/auth"))
+        assertTrue(UrlSecurityValidator.isExternalOAuthProviderUrl("https://appleid.apple.com/auth/authorize"))
+        assertTrue(UrlSecurityValidator.isGoogleIdentityHost("https://accounts.google.com/gsi/button"))
+        assertTrue(UrlSecurityValidator.isGoogleIdentityHost("https://accounts.google.com.vn/gsi/iframe"))
+        assertTrue(UrlSecurityValidator.isGoogleIdentityHost("https://gds.google.com/web/chip"))
+        assertFalse(UrlSecurityValidator.isGoogleIdentityHost("https://www.facebook.com/tr?id=123"))
+        assertFalse(UrlSecurityValidator.isGoogleIdentityHost("https://accounts.google.com.evil.tld/gsi/button"))
+
+        // Subresource 3P-cookie gating: arbitrary non-Google background subresources must NOT enable global 3P cookies
+        assertFalse(
+            InAppChessActivity.shouldEnableOAuthCookiesForRequest(
+                rawUrl = "https://www.facebook.com/tr?id=pixel",
+                isForMainFrame = false,
+                hasActiveOAuthPopup = false
+            )
+        )
+        assertFalse(
+            InAppChessActivity.shouldEnableOAuthCookiesForRequest(
+                rawUrl = "https://discord.com/api/oauth2/authorize",
+                isForMainFrame = false,
+                hasActiveOAuthPopup = false
+            )
+        )
+        // Official Google GIS iframe, active OAuth popup, and main-frame OAuth navigations ARE permitted
+        assertTrue(
+            InAppChessActivity.shouldEnableOAuthCookiesForRequest(
+                rawUrl = "https://accounts.google.com/gsi/iframe/select",
+                isForMainFrame = false,
+                hasActiveOAuthPopup = false
+            )
+        )
+        assertTrue(
+            InAppChessActivity.shouldEnableOAuthCookiesForRequest(
+                rawUrl = "https://appleid.apple.com/auth/authorize",
+                isForMainFrame = true,
+                hasActiveOAuthPopup = false
+            )
+        )
+        assertTrue(
+            InAppChessActivity.shouldEnableOAuthCookiesForRequest(
+                rawUrl = "https://www.facebook.com/v18.0/dialog/oauth",
+                isForMainFrame = false,
+                hasActiveOAuthPopup = true
+            )
+        )
+
+        // Popup header spoofing protection: about:blank and disallowed URLs NEVER display lock icon
+        assertEquals(
+            InAppChessActivity.POPUP_NEUTRAL_LOADING_TITLE,
+            InAppChessActivity.formatPopupHeaderTitle(null, approvedCustomHost = null)
+        )
+        assertEquals(
+            InAppChessActivity.POPUP_NEUTRAL_LOADING_TITLE,
+            InAppChessActivity.formatPopupHeaderTitle("about:blank", approvedCustomHost = null)
+        )
+        assertFalse(InAppChessActivity.POPUP_NEUTRAL_LOADING_TITLE.contains("🔒"))
+        assertEquals(
+            InAppChessActivity.POPUP_NEUTRAL_LOADING_TITLE,
+            InAppChessActivity.formatPopupHeaderTitle("https://evil.us.auth0.com/authorize", approvedCustomHost = null)
+        )
+        assertEquals(
+            "🔒 Đăng nhập · accounts.google.com",
+            InAppChessActivity.formatPopupHeaderTitle("https://accounts.google.com/o/oauth2/v2/auth", approvedCustomHost = null)
+        )
+    }
+
+    @Test
+    fun `CRITICAL-01 and HIGH-01 enforce FLAG_SECURE on OAuth popup during Livestream and purge 3P cookies after 2FA`() {
+        // 1. Gameplay in Livestream Stealth Mode: FLAG_SECURE is cleared ONLY while non-sensitive
+        val gameplaySensitive = InAppChessActivity.computeIsSensitiveAuthState(
+            hasActiveOAuthPopup = false,
+            pendingMainFrameAuthNavigation = false,
+            isPasswordInputFocused = false,
+            passwordSessionLatched = false,
+            passwordLatchedInPopup = false,
+            passwordCooldownActive = false,
+            currentUrl = "https://www.chess.com/play/online"
+        )
+        assertFalse(gameplaySensitive)
+        assertFalse(InAppChessActivity.shouldKeepWindowFlagSecure(isLivestreamStealthActive = true, isSensitiveAuth = gameplaySensitive))
+        assertTrue(
+            InAppChessActivity.shouldShowExternalLivestreamOverlays(
+                isLivestreamStealthActive = true,
+                activityVisible = true,
+                hiddenByVolume = false,
+                isSensitiveAuth = gameplaySensitive
+            )
+        )
+        assertFalse(
+            InAppChessActivity.shouldBlockObscuredTouch(
+                isLivestreamStealthActive = true,
+                isSensitiveAuth = gameplaySensitive,
+                motionEventFlags = MotionEvent.FLAG_WINDOW_IS_OBSCURED
+            )
+        )
+
+        // 2. Opening Google OAuth popup or initiating auth loadUrl IMMEDIATELY forces FLAG_SECURE + hides overlays + blocks obscured touches
+        val popupSensitiveBeforeFirstFrame = InAppChessActivity.computeIsSensitiveAuthState(
+            hasActiveOAuthPopup = true,
+            pendingMainFrameAuthNavigation = false,
+            isPasswordInputFocused = false,
+            passwordSessionLatched = false,
+            passwordLatchedInPopup = false,
+            passwordCooldownActive = false,
+            currentUrl = "https://www.chess.com/play/online"
+        )
+        assertTrue(popupSensitiveBeforeFirstFrame)
+        assertTrue(InAppChessActivity.shouldKeepWindowFlagSecure(isLivestreamStealthActive = true, isSensitiveAuth = popupSensitiveBeforeFirstFrame))
+        assertFalse(
+            InAppChessActivity.shouldShowExternalLivestreamOverlays(
+                isLivestreamStealthActive = true,
+                activityVisible = true,
+                hiddenByVolume = false,
+                isSensitiveAuth = popupSensitiveBeforeFirstFrame
+            )
+        )
+        assertTrue(
+            InAppChessActivity.shouldBlockObscuredTouch(
+                isLivestreamStealthActive = true,
+                isSensitiveAuth = popupSensitiveBeforeFirstFrame,
+                motionEventFlags = MotionEvent.FLAG_WINDOW_IS_OBSCURED
+            )
+        )
+
+        val pendingLoadSensitiveBeforeFirstFrame = InAppChessActivity.computeIsSensitiveAuthState(
+            hasActiveOAuthPopup = false,
+            pendingMainFrameAuthNavigation = true,
+            isPasswordInputFocused = false,
+            passwordSessionLatched = false,
+            passwordLatchedInPopup = false,
+            passwordCooldownActive = false,
+            currentUrl = "https://www.chess.com/play/online"
+        )
+        assertTrue(pendingLoadSensitiveBeforeFirstFrame)
+        assertTrue(InAppChessActivity.shouldKeepWindowFlagSecure(isLivestreamStealthActive = true, isSensitiveAuth = pendingLoadSensitiveBeforeFirstFrame))
+
+        // 3. HIGH-01: Password latch set inside popup (latchedOriginPath == null) or on /login releases cleanly on gameplay arrival
+        assertTrue(
+            "Popup password latch (null originPath) must release once popup closes on gameplay board",
+            InAppChessActivity.shouldReleasePasswordLatchOnGameplay(
+                passwordSessionLatched = true,
+                hasActiveOAuthPopup = false,
+                isPasswordFocused = false,
+                latchedOriginPath = null,
+                currentOriginPath = "www.chess.com/play/online",
+                currentUrl = "https://www.chess.com/play/online"
+            )
+        )
+        assertTrue(
+            "Main-frame /login password latch must release when redirected to root gameplay homepage",
+            InAppChessActivity.shouldReleasePasswordLatchOnGameplay(
+                passwordSessionLatched = true,
+                hasActiveOAuthPopup = false,
+                isPasswordFocused = false,
+                latchedOriginPath = "lichess.org/login",
+                currentOriginPath = "lichess.org/",
+                currentUrl = "https://lichess.org/"
+            )
+        )
+        assertFalse(
+            "Password latch must NOT release while OAuth popup is still open",
+            InAppChessActivity.shouldReleasePasswordLatchOnGameplay(
+                passwordSessionLatched = true,
+                hasActiveOAuthPopup = true,
+                isPasswordFocused = false,
+                latchedOriginPath = null,
+                currentOriginPath = "www.chess.com/play/online",
+                currentUrl = "https://www.chess.com/play/online"
+            )
+        )
+
+        // 4. HIGH-01: Deferred 1.5s OAuth cookie purge executes on gameplay arrival without being blocked by 20s cooldown
+        assertFalse(
+            InAppChessActivity.shouldExecuteDeferredOAuthCookiePurge(
+                hasActiveOAuthPopup = true,
+                isPasswordFocused = false,
+                pendingMainFrameAuthNav = false,
+                currentMainFrameUrl = "https://www.chess.com/play/online"
+            )
+        )
+        assertFalse(
+            InAppChessActivity.shouldExecuteDeferredOAuthCookiePurge(
+                hasActiveOAuthPopup = false,
+                isPasswordFocused = false,
+                pendingMainFrameAuthNav = false,
+                currentMainFrameUrl = "https://www.chess.com/callback/google"
+            )
+        )
+        assertTrue(
+            InAppChessActivity.shouldExecuteDeferredOAuthCookiePurge(
+                hasActiveOAuthPopup = false,
+                isPasswordFocused = false,
+                pendingMainFrameAuthNav = false,
+                currentMainFrameUrl = "https://www.chess.com/play/online"
+            )
+        )
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

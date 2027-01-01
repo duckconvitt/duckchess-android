@@ -35,6 +35,7 @@ import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import com.duckchess.live.R
@@ -45,6 +46,7 @@ import com.duckchess.live.config.SettingsListener
 import com.duckchess.live.config.SettingsStore
 import com.duckchess.live.engine.MoveQualityClassifier
 import com.duckchess.live.engine.StockfishUciEngine
+import com.duckchess.live.media.CleanMediaExporter
 import com.duckchess.live.model.AnalysisSnapshot
 import com.duckchess.live.model.EvalScore
 import com.duckchess.live.model.EvalType
@@ -57,11 +59,18 @@ import com.duckchess.live.overlay.BoardOverlayView
 import com.duckchess.live.overlay.FloatingHudView
 import com.duckchess.live.ui.InAppChessActivity
 import com.duckchess.live.ui.LiveMainActivity
+import com.duckchess.live.vip.Android14LivestreamWarningModalView
+import com.duckchess.live.vip.ApkVipContract
+import com.duckchess.live.vip.ApkVipManager
+import com.duckchess.live.vip.ApkVipState
+import com.duckchess.live.vip.ApkVipTier
+import com.duckchess.live.vip.VipPaywallModalView
 import com.duckchess.live.vision.BoardDetector
 import com.duckchess.live.vision.DuckVisionEngine
 import com.duckchess.live.vision.GeometricArrowMask
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -82,6 +91,27 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private var arrowParams: WindowManager.LayoutParams? = null
     private var floatingHudView: FloatingHudView? = null
     private var hudParams: WindowManager.LayoutParams? = null
+    private var overlayVipModal: VipPaywallModalView? = null
+    private var overlayLiveWarningModal: Android14LivestreamWarningModalView? = null
+    private var acceptedBelowAndroid14InSession: Boolean = false
+    private lateinit var vipManager: ApkVipManager
+
+    @Volatile
+    private var pendingCleanScreenshot = false
+
+    @Volatile
+    private var cleanScreenshotRequestedAtMs = 0L
+
+    private val cleanExportExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "duckchess-overlay-export").apply { isDaemon = true }
+    }
+    private val vipStateListener: (ApkVipState) -> Unit = {
+        mainHandler.post {
+            if (serviceAlive) {
+                floatingHudView?.render(LiveStateRepository.current)
+            }
+        }
+    }
 
     @Volatile
     private var mediaProjection: MediaProjection? = null
@@ -262,6 +292,9 @@ class LiveAnalyzerService : Service(), SettingsListener {
         lastAppliedSettings = settingsStore.settings
         stockfish = StockfishUciEngine(this)
         vision = DuckVisionEngine(File(filesDir, SettingsStore.THEME_BANK_FILENAME))
+        vipManager = ApkVipManager.get(this)
+        vipManager.addListener(vipStateListener)
+        vipManager.refreshAsync(includeQr = false)
         LiveStateRepository.addThemeClearListener(themeClearListener)
         displayManager = getSystemService(DISPLAY_SERVICE) as? DisplayManager
         displayManager?.registerDisplayListener(displayListener, mainHandler)
@@ -411,7 +444,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
         }
         val notif = builder
             .setContentTitle("duckchess đang theo dõi trực tiếp")
-            .setContentText("Bấm ↻ trên khung nổi để đồng bộ bàn cờ")
+            .setContentText("Tự động nhận diện & phân tích bàn cờ trực tiếp")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(openApp)
             .build()
@@ -501,12 +534,27 @@ class LiveAnalyzerService : Service(), SettingsListener {
             hParams,
             settingsStore,
             object : FloatingHudView.Callbacks {
-                override fun onSyncClicked() {
-                    if (mediaProjection == null || !LiveStateRepository.current.hasProjection) {
-                        ProjectionRequestActivity.launch(this@LiveAnalyzerService)
-                    } else {
-                        triggerCleanSync(manualUserRequest = true)
-                    }
+                override fun onCleanScreenshotClicked() {
+                    requestExternalCleanScreenshot()
+                }
+
+                override fun onCleanVideoClicked() {
+                    handleExternalCleanVideoClicked()
+                }
+
+                override fun onLivestreamClicked() {
+                    handleExternalLivestreamClicked()
+                }
+
+                override fun onOpenVipModalClicked() {
+                    showOverlayVipPaywallModal(
+                        tier = ApkVipTier.VIDEO_10K,
+                        autoStartVideoOnUnlock = false
+                    )
+                }
+
+                override fun onOpenLiveVipModalClicked() {
+                    handleExternalLiveVipManageClicked()
                 }
 
                 override fun onStopClicked() {
@@ -567,7 +615,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
             LiveStateRepository.update {
                 it.copy(
                     hasProjection = false,
-                    statusMessage = "Quyền quay màn hình đã hết hạn — bấm ↻ để cấp lại"
+                    statusMessage = "Quyền quay màn hình đã hết hạn — hãy bật lại từ ứng dụng"
                 )
             }
             mainHandler.post { floatingHudView?.render(LiveStateRepository.current) }
@@ -668,6 +716,9 @@ class LiveAnalyzerService : Service(), SettingsListener {
         val vis = if (!inHostApp && isScreenUnlockedAndInteractive()) View.VISIBLE else View.GONE
         boardOverlayView?.visibility = vis
         floatingHudView?.visibility = vis
+        if (inHostApp) {
+            dismissOverlayVipPaywallModal()
+        }
     }
 
     private fun requestCompositorNudge() {
@@ -827,7 +878,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
 
             val bmp = latestFrameBitmap
             if (bmp == null || bmp.isRecycled) {
-                if (pendingSync || hasValidBoardSync) {
+                if (pendingCleanScreenshot || pendingSync || hasValidBoardSync) {
                     requestCompositorNudge()
                     nextDelay = 50L
                 } else {
@@ -838,6 +889,43 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     nextDelay = 350L
                 }
                 return
+            }
+
+            if (pendingCleanScreenshot) {
+                if (!gotFreshImage && latestFrameTimestampMs < cleanScreenshotRequestedAtMs && (now - cleanScreenshotRequestedAtMs) < 320L) {
+                    requestCompositorNudge()
+                    nextDelay = 40L
+                    return
+                }
+                pendingCleanScreenshot = false
+                val cleanCopy = try {
+                    bmp.copy(Bitmap.Config.ARGB_8888, false)
+                } catch (_: Throwable) {
+                    null
+                }
+                mainHandler.post {
+                    restoreOverlaysAfterSync()
+                }
+                if (cleanCopy != null) {
+                    val appCtx = applicationContext
+                    cleanExportExecutor.execute {
+                        val res = CleanMediaExporter.exportCleanScreenshot(appCtx, cleanCopy)
+                        try {
+                            cleanCopy.recycle()
+                        } catch (_: Throwable) {
+                        }
+                        mainHandler.post {
+                            Toast.makeText(
+                                appCtx,
+                                res.fold(
+                                    onSuccess = { "📷 Đã lưu ảnh sạch vào Bộ sưu tập (Screenshots)" },
+                                    onFailure = { "Không lưu được ảnh: ${it.message ?: "lỗi bộ nhớ"}" }
+                                ),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
             }
 
             if (pendingSync) {
@@ -1355,6 +1443,10 @@ class LiveAnalyzerService : Service(), SettingsListener {
             // Mid-game 100% auto sync: preserve current Black/White side when auto-resyncing mid-game
             val preferredOri = if (wasSynced && !isManualUserSync) vision.orientation else null
             var rec = vision.recognizeBestOrientation(canonical, null, preferredOri)
+            if (vision.isInvertedCampBitboards(rec.whiteBitboard, rec.blackBitboard)) {
+                vision.orientation = if (vision.orientation == "white") "black" else "white"
+                rec = vision.recognize(canonical, arrowMask = null)
+            }
             val reconciled = gameTracker.reconcilePiecePlacement(
                 observedBoardFen = rec.boardFen,
                 highlightedSquares = rec.highlightedPair,
@@ -1398,27 +1490,38 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     geoHl == null
                 )
 
-                // Automatic opposite-orientation fallback for sparse endgames
+                // Automatic opposite-orientation fallback for sparse endgames or detected camp inversion
                 if (!synced) {
-                    val altOri = if (vision.orientation == "white") "black" else "white"
-                    vision.orientation = altOri
-                    rec = vision.recognize(canonical, arrowMask = null)
-                    obsPos = ChessPosition.fromFen("${rec.boardFen} w - - 0 1")
-                    geoHl = if (obsPos != null) inferGeometricHighlightMove(obsPos, rec.highlightedPair) else null
-                    inferredTurn = resolveSyncTurn(
-                        boardFen = rec.boardFen,
-                        hl = rec.highlightedPair,
-                        isManualUserSync = isManualUserSync,
-                        prevBoardFen = prevBoardFen,
-                        prevWhiteToMove = prevWhiteToMove,
-                        wasSynced = wasSynced
-                    )
-                    synced = gameTracker.resyncPiecePlacement(
-                        rec.boardFen,
-                        inferredTurn,
-                        geoHl?.first,
-                        geoHl == null
-                    )
+                    val origOri = vision.orientation
+                    val canTryAltOri = java.lang.Long.bitCount(rec.occupiedBitboard) <= 14 ||
+                        vision.isInvertedCampBitboards(rec.whiteBitboard, rec.blackBitboard)
+                    if (canTryAltOri) {
+                        val altOri = if (origOri == "white") "black" else "white"
+                        vision.orientation = altOri
+                        val altRec = vision.recognize(canonical, arrowMask = null)
+                        if (!vision.isInvertedCampBitboards(altRec.whiteBitboard, altRec.blackBitboard)) {
+                            rec = altRec
+                            obsPos = ChessPosition.fromFen("${rec.boardFen} w - - 0 1")
+                            geoHl = if (obsPos != null) inferGeometricHighlightMove(obsPos, rec.highlightedPair) else null
+                            inferredTurn = resolveSyncTurn(
+                                boardFen = rec.boardFen,
+                                hl = rec.highlightedPair,
+                                isManualUserSync = isManualUserSync,
+                                prevBoardFen = prevBoardFen,
+                                prevWhiteToMove = prevWhiteToMove,
+                                wasSynced = wasSynced
+                            )
+                            synced = gameTracker.resyncPiecePlacement(
+                                rec.boardFen,
+                                inferredTurn,
+                                geoHl?.first,
+                                geoHl == null
+                            )
+                        }
+                        if (!synced) {
+                            vision.orientation = origOri
+                        }
+                    }
                 }
 
                 if (!synced) {
@@ -1445,7 +1548,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
                                 isModalOccluded = false,
                                 analysis = null,
                                 learnedThemeCount = vision.learnedThemeCount,
-                                statusMessage = "Chưa rõ thế cờ — hãy mở bàn cờ rõ nét và bấm ↻"
+                                statusMessage = "Chưa rõ thế cờ — hãy mở bàn cờ rõ nét để tự đồng bộ"
                             )
                         }
                         floatingHudView?.render(LiveStateRepository.current)
@@ -1499,11 +1602,14 @@ class LiveAnalyzerService : Service(), SettingsListener {
         val activeMask = if (arrowsTemporarilySuppressed) null else currentArrowMask
         val rec = vision.recognize(canonical, activeMask)
 
-        // Instant detection of New Game / Board Reset (32 pieces restored after captures)
+        // Instant detection of New Game / Board Reset (32 pieces restored after captures or 180-deg board flip)
         val obsCount = java.lang.Long.bitCount(rec.occupiedBitboard)
         val curCount = java.lang.Long.bitCount(gameTracker.position.occupiedBitboard)
-        if (obsCount == 32 && curCount <= 29) {
-            triggerCleanSync(130L)
+        if ((obsCount == 32 && curCount <= 29) ||
+            vision.isInvertedCampBitboards(rec.whiteBitboard, rec.blackBitboard)
+        ) {
+            hasValidBoardSync = false
+            triggerCleanSync(80L)
             return
         }
 
@@ -1767,6 +1873,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
         wasSynced: Boolean
     ): Boolean {
         val pos = ChessPosition.fromFen("$boardFen w - - 0 1") ?: return true
+        if (boardFen == ChessPosition.STARTING_BOARD_FEN) return true
         // 1. If either King is currently in check, the checked side MUST be the side to move!
         if (pos.isInCheck(true)) return true
         if (pos.isInCheck(false)) return false
@@ -1912,7 +2019,11 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 )
             } else {
                 // Opponent's turn: keep EvalBar live + check for smart Premove!
-                val premove = computeSmartPremove(pos, cfg.elo, myGen, expectedFen)
+                val premove = if (cfg.showOverlayPremove) {
+                    computeSmartPremove(pos, cfg.elo, myGen, expectedFen)
+                } else {
+                    null
+                }
                 if (myGen != engineReqGen.get() || modalOccludedActive || gameTracker.position.toFen() != expectedFen) {
                     return@analyzeAsync
                 }
@@ -2219,6 +2330,10 @@ class LiveAnalyzerService : Service(), SettingsListener {
         mainHandler.removeCallbacksAndMessages(null)
         stopCaptureOnly()
         scrubCaptureMemory(releaseArrays = true)
+        dismissOverlayVipPaywallModal()
+        if (this::vipManager.isInitialized) {
+            vipManager.removeListener(vipStateListener)
+        }
         val wm = windowManager
         if (wm != null) {
             boardOverlayView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
@@ -2269,6 +2384,11 @@ class LiveAnalyzerService : Service(), SettingsListener {
         stopCaptureOnly()
         scrubCaptureMemory(releaseArrays = true)
         stockfish.shutdown()
+        dismissOverlayVipPaywallModal()
+        dismissOverlayLiveWarningModal()
+        if (this::vipManager.isInitialized) {
+            vipManager.removeListener(vipStateListener)
+        }
         val wm = windowManager
         if (wm != null) {
             boardOverlayView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
@@ -2289,6 +2409,197 @@ class LiveAnalyzerService : Service(), SettingsListener {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun requestExternalCleanScreenshot() {
+        if (mediaProjection == null || !LiveStateRepository.current.hasProjection) {
+            ProjectionRequestActivity.launch(this)
+            return
+        }
+        mainHandler.post {
+            val now = System.currentTimeMillis()
+            cleanScreenshotRequestedAtMs = now
+            hideOverlaysUntilMs = now + 110L
+            pendingCleanScreenshot = true
+            boardOverlayView?.alpha = 0f
+            floatingHudView?.alpha = 0f
+            setHudTouchable(false)
+            boardOverlayView?.nudgeCompositorFlush()
+            floatingHudView?.invalidate()
+            mainHandler.removeCallbacks(failsafeRestoreRunnable)
+            mainHandler.postDelayed(failsafeRestoreRunnable, 1100L)
+        }
+    }
+
+    private fun handleExternalCleanVideoClicked() {
+        if (!vipManager.isVipCurrentlyActive()) {
+            showOverlayVipPaywallModal(
+                tier = ApkVipTier.VIDEO_10K,
+                autoStartVideoOnUnlock = true
+            )
+            return
+        }
+        launchCleanVideoInAppWorkspace()
+    }
+
+    private fun handleExternalLiveVipManageClicked() {
+        if (!ApkVipContract.isDeviceAndroid14OrAbove() && !acceptedBelowAndroid14InSession) {
+            showOverlayBelowAndroid14Disclaimer {
+                acceptedBelowAndroid14InSession = true
+                showOverlayVipPaywallModal(
+                    tier = ApkVipTier.LIVESTREAM_50K,
+                    autoStartVideoOnUnlock = false,
+                    autoStartLivestreamOnUnlock = false
+                )
+            }
+            return
+        }
+        showOverlayVipPaywallModal(
+            tier = ApkVipTier.LIVESTREAM_50K,
+            autoStartVideoOnUnlock = false,
+            autoStartLivestreamOnUnlock = false
+        )
+    }
+
+    private fun handleExternalLivestreamClicked() {
+        val proceedAfterVersionGate = {
+            if (!vipManager.isLiveVipCurrentlyActive()) {
+                showOverlayVipPaywallModal(
+                    tier = ApkVipTier.LIVESTREAM_50K,
+                    autoStartVideoOnUnlock = false,
+                    autoStartLivestreamOnUnlock = true
+                )
+            } else {
+                launchLivestreamInAppWorkspace()
+            }
+        }
+        if (!ApkVipContract.isDeviceAndroid14OrAbove() && !acceptedBelowAndroid14InSession) {
+            showOverlayBelowAndroid14Disclaimer {
+                acceptedBelowAndroid14InSession = true
+                proceedAfterVersionGate()
+            }
+        } else {
+            proceedAfterVersionGate()
+        }
+    }
+
+    private fun showOverlayBelowAndroid14Disclaimer(onAccepted: () -> Unit) {
+        val wm = windowManager ?: return
+        if (!serviceAlive || overlayLiveWarningModal != null) return
+        val modal = Android14LivestreamWarningModalView(
+            context = this,
+            mode = Android14LivestreamWarningModalView.Mode.ANDROID_BELOW_14_DISCLAIMER,
+            onConfirm = {
+                dismissOverlayLiveWarningModal()
+                onAccepted()
+            },
+            onCancel = {
+                dismissOverlayLiveWarningModal()
+            }
+        )
+        try {
+            wm.addView(modal, Android14LivestreamWarningModalView.createOverlayLayoutParams())
+            overlayLiveWarningModal = modal
+            modal.requestFocus()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun dismissOverlayLiveWarningModal() {
+        val modal = overlayLiveWarningModal ?: return
+        overlayLiveWarningModal = null
+        try {
+            windowManager?.removeView(modal)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun launchCleanVideoInAppWorkspace() {
+        dismissOverlayVipPaywallModal()
+        Toast.makeText(
+            applicationContext,
+            "🎥 Mở Web Cờ quay ẩn tool 100% (bạn vẫn thấy mũi tên, video lưu ra sạch bóng!)",
+            Toast.LENGTH_LONG
+        ).show()
+        InAppChessActivity.launch(
+            this,
+            fromService = true,
+            autoStartCleanVideo = true
+        )
+        mainHandler.postDelayed({ stopFullService() }, 150L)
+    }
+
+    private fun launchLivestreamInAppWorkspace() {
+        dismissOverlayVipPaywallModal()
+        dismissOverlayLiveWarningModal()
+        InAppChessActivity.launch(
+            this,
+            fromService = true,
+            autoStartLivestream = true
+        )
+        mainHandler.postDelayed({ stopFullService() }, 150L)
+    }
+
+    private fun showOverlayVipPaywallModal(
+        tier: ApkVipTier = ApkVipTier.VIDEO_10K,
+        autoStartVideoOnUnlock: Boolean = false,
+        autoStartLivestreamOnUnlock: Boolean = false
+    ) {
+        val wm = windowManager ?: return
+        if (!serviceAlive || overlayVipModal != null) return
+        val modal = VipPaywallModalView(
+            context = this,
+            vipManager = vipManager,
+            tier = tier,
+            onSaveQrBitmap = { qrBmp, code ->
+                val copyBmp = qrBmp.copy(Bitmap.Config.ARGB_8888, false)
+                val appCtx = applicationContext
+                cleanExportExecutor.execute {
+                    val saved = CleanMediaExporter.exportQrImageToGallery(appCtx, copyBmp, code)
+                    try {
+                        copyBmp.recycle()
+                    } catch (_: Throwable) {
+                    }
+                    mainHandler.post {
+                        Toast.makeText(
+                            appCtx,
+                            saved.fold(
+                                onSuccess = { "💾 Đã lưu ảnh mã VietQR vào Thư viện ảnh" },
+                                onFailure = { "Không lưu được ảnh QR: ${it.message}" }
+                            ),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            },
+            onVipActivated = {
+                dismissOverlayVipPaywallModal()
+                floatingHudView?.render(LiveStateRepository.current)
+                if (autoStartLivestreamOnUnlock) {
+                    launchLivestreamInAppWorkspace()
+                } else if (autoStartVideoOnUnlock) {
+                    launchCleanVideoInAppWorkspace()
+                }
+            },
+            onDismissRequest = {
+                dismissOverlayVipPaywallModal()
+            }
+        )
+        try {
+            wm.addView(modal, VipPaywallModalView.createOverlayLayoutParams())
+            overlayVipModal = modal
+            modal.requestFocus()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun dismissOverlayVipPaywallModal() {
+        val modal = overlayVipModal ?: return
+        overlayVipModal = null
+        try {
+            windowManager?.removeView(modal)
+        } catch (_: Throwable) {
+        }
+    }
 
     companion object {
         const val ACTION_START_PROJECTION = "com.duckchess.live.START_PROJECTION"

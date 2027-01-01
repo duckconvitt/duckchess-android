@@ -24,8 +24,8 @@ android {
         applicationId "com.duckchess.live"
         minSdk 24
         targetSdk 34
-        versionCode 24
-        versionName "2.4"
+        versionCode 26
+        versionName "2.6"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 

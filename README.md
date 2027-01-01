@@ -2,14 +2,14 @@
 
 <img src="app/src/main/res/drawable-nodpi/duckchess_logo.png" alt="duckchess logo" width="96" />
 
-# duckchess — Android Live Analyzer (`v2.4`)
+# duckchess — Android Live Analyzer (`v2.6`)
 
-**Trợ lý phân tích cờ vua trực tiếp theo thời gian thực trên mọi máy Android & giả lập (BlueStacks / LDPlayer)**
+**Trợ lý phân tích cờ vua AI theo thời gian thực trên mọi máy Android & giả lập (BlueStacks / LDPlayer)**
 
 ![Platform](https://img.shields.io/badge/Platform-Android%207.0--15%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![Language](https://img.shields.io/badge/Kotlin-1.9%2B-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
-![Engine](https://img.shields.io/badge/Engine-Stockfish%20WASM%20Universal-black?style=flat-square)
-![Release](https://img.shields.io/badge/Version-v2.4-D9FF61?style=flat-square)
+![Engine](https://img.shields.io/badge/Engine-Stockfish%2019%20NNUE-black?style=flat-square)
+![Release](https://img.shields.io/badge/Version-v2.6-D9FF61?style=flat-square)
 
 </div>
 
@@ -21,24 +21,26 @@
 
 ## Tải về & Cài đặt nhanh (`duckchess-live.apk`)
 
-1. Tải trực tiếp file **[`duckchess-live.apk` (Bản mới nhất `v2.4`)](https://github.com/duckconvitt/duckchess-android/releases/latest/download/duckchess-live.apk)** hoặc xem đầy đủ tại mục **[Releases](https://github.com/duckconvitt/duckchess-android/releases)**.
-2. Cài đặt lên mọi điện thoại Android (Android 7.0 – Android 15+, gói Universal siêu nhẹ `~1.9 MB` tối ưu R8 tương thích mọi kiến trúc chip `arm64`, `armv7`, `x86_64`) hoặc kéo thả trực tiếp file `.apk` vào giả lập **BlueStacks / LDPlayer**.
-3. **2 Chế độ hoạt động linh hoạt (`v2.4`)**:
-   - **🌐 Chơi Ngay Trong App (Chess.com / Lichess — Khuyên dùng)**: Mở bàn cờ Web trực tiếp ngay bên trong **duckchess** (bảo mật 100% HTTPS, bật cố định `FLAG_SECURE` chống chụp lén Recent Apps, hỗ trợ đăng nhập Google 2FA mượt mà và tự xóa Cookie SSO gốc sau khi đăng nhập) — **không cần cấp quyền quay màn hình**, **không bị màn hình đen (`FLAG_SECURE`)** như khi dùng app Chess.com cài ngoài!
-   - **▶ Khung Nổi Ngoài App**: Dùng đè lên trình duyệt **Chrome** hoặc các ứng dụng cờ không chặn quay màn hình; bản `v2.3` đã mở khóa hoàn toàn cảm ứng xuyên thấu trên **Android 12 / 13 / 14 / 15+**.
+1. Tải trực tiếp file **[`duckchess-live.apk` (Bản mới nhất `v2.6`)](https://github.com/duckconvitt/duckchess-android/releases/latest/download/duckchess-live.apk)** hoặc xem đầy đủ tại mục **[Releases](https://github.com/duckconvitt/duckchess-android/releases)**.
+2. Cài đặt lên mọi điện thoại Android (Android 7.0 – Android 15+, gói Universal siêu nhẹ `~3.0 MB` tối ưu R8 tương thích mọi kiến trúc chip `arm64`, `armv7`, `x86_64`) hoặc kéo thả trực tiếp file `.apk` vào giả lập **BlueStacks / LDPlayer** (hỗ trợ cài đè trực tiếp lên bản cũ không mất dữ liệu).
+3. **3 Chế độ hoạt động & Giao diện Desktop-Style 3 Tab (`v2.6`)**:
+   - **🌐 Chơi Ngay Trong App (Chess.com / Lichess — Khuyên dùng)**: Mở bàn cờ Web trực tiếp bên trong **duckchess** (bảo mật 100% HTTPS, hỗ trợ đăng nhập Google OAuth qua Chrome Custom Tabs không bị nhảy sang app Chess.com ngoài, tích hợp nút **📷 Chụp ảnh bàn cờ sạch** và **🎥 Quay video bàn cờ sạch MP4** không dính bất kỳ giao diện tool nào).
+   - **▶ Bật Khung Nổi Ngoài App**: Dùng đè lên trình duyệt hoặc ứng dụng cờ ngoài (mở khóa hoàn toàn cảm ứng xuyên thấu trên Android 12–15+).
+   - **📡 Chế Độ Livestream Ẩn Tool (Android 14+)**: Chế độ Single-App MediaProjection trên Android 14+ giúp phát trực tiếp chỉ riêng cửa sổ cờ mà không lộ khung nổi/mũi tên gợi ý trên luồng stream.
+   - **🖼 Tab Chơi Từ Ảnh & 📚 Tab Học Chiến Thuật**: Quét thế cờ từ ảnh chụp màn hình để đấu tiếp với AI hoặc luyện kho bài tập chiến thuật + âm thanh cờ trực tiếp trong app.
 4. **Mẹo để nhận diện mượt 100%**: Ưu tiên để **bàn cờ & quân cờ mặc định** và đóng gọn bảng cài đặt `⚙` để không che bàn cờ.
 
 ---
 
-## Điểm mới & Tính năng nổi bật (`v2.4`)
+## Điểm mới & Tính năng nổi bật (`v2.6`)
 
 | Nhóm tính năng | Chi tiết |
 | :--- | :--- |
-| **1. Gia Cố Bảo Mật Toàn Diện & Đăng Nhập Google 2FA Mượt (`v2.4`)** | • Khóa cứng `HTTPS` + `network_security_config.xml` (chặn User CA/MITM), cấm trích xuất Cookie (`allowBackup="false"` + `data_extraction_rules`), bật cố định `FLAG_SECURE` chống chụp Recent Apps & chống Tapjacking (`HIDE_OVERLAY_WINDOWS`).<br>• Hỗ trợ đăng nhập Google/Apple 2FA ngay trong app không văng ra app Chess.com ngoài, tự ẩn mũi tên khi nhập mật khẩu và **tự động xóa Cookie SSO gốc** sau khi đăng nhập xong; thêm nút **`🔒 Xoá phiên đăng nhập Web Cờ`** ngay ở màn hình chính.<br>• Cô lập hoàn toàn Stockfish WASM với origin ngẫu nhiên 128-bit + CSP nghiêm ngặt, mã hóa R8 + chữ ký `v2 + v3` (chống lỗ hổng Janus) giúp file APK nhẹ chỉ **`~1.9 MB`**. |
-| **2. 100% Tự động — Chuẩn Cả Bên Đen & Tàn Cuộc** | • Tự động định vị bàn cờ 8×8 trên màn hình dọc, tự bám lại khi cuộn trang web và chuẩn hoá nhận diện chiều quân **Đen / Trắng** ngay cả khi đồng bộ giữa ván.<br>• Khử nhiễu vương miện Vua & viền đỏ chiếu tướng ở tàn cuộc ít quân khi 2 Vua áp sát nhau. |
-| **3. Sửa Triệt Để Lichess & Hiển Thị Quân Phong Cấp** | • Nhận diện chuẩn highlight xanh ô-liu & nhập thành trên **Lichess Android**, triệt tiêu lỗi kẹt *"Chờ đối thủ"* sau nước ăn quân.<br>• Hiển thị rõ huy hiệu quân Phong cấp (**`=Q`, `=N`, `=R`, `=B` — Phong Hậu/Mã/Xe/Tượng**) ngay đầu mũi tên và trên thanh nổi. |
-| **4. Tối Ưu Máy Yếu & Chuẩn Hoá Thanh ELO** | • Tái sử dụng bộ đệm ảnh `0-allocation` + **LRU Cache 64 thế cờ** giảm tải tối đa RAM/CPU cho máy cấu hình thấp.<br>• Chuẩn hoá thanh kéo **Realtime ELO** (`1320 → Tối đa`) trên động cơ Stockfish WASM. |
-| **5. Thanh nổi gọn nhẹ & 45+ Khai cuộc (`⚙`)** | • Hiển thị **Mũi tên gợi ý** (`!!` Thiên tài, `★` Tốt nhất, `✓` Khá, Premove) và thanh **Adaptive Eval Bar**.<br>• Tích hợp **45+ Khai cuộc Trắng / Đen** (gồm **Alien Gambit** bắt buộc thí Mã 1 mũi tên, **London System**, **Dog Gambit**, **Bongcloud**, **Stafford**...).<br>• Bấm **`−`** để thu gọn hoàn toàn về huy hiệu **logo `duckchess` nổi**. |
+| **1. Nâng Cấp Động Cơ Stockfish 19 NNUE (`~3450 ELO`) & 3 Tốc Độ Đi Cờ** | • Tích hợp **Stockfish 19 NNUE (`nn-61e7af4bb97d`)** chạy độc lập trong sandbox 0-mạng tốc độ cao.<br>• 3 chế độ tốc độ trực quan: **⚡ Nhanh** (Siêu chớp / Bullet), **Bình thường** (Cờ chớp / Blitz), **Chậm** (Tính sâu chuẩn Đại kiện tướng / Cờ tiêu chuẩn) cùng thanh kéo **Mức ELO (`800 → 3200 · Tối đa`)**. |
+| **2. Giao Diện Desktop-Style 3 Tab (`Trực tiếp` · `Chơi từ ảnh` · `Học`)** | • Thiết kế lại đồng bộ chuẩn giao diện PC Dark-Moss hiện đại.<br>• Thêm tab **Chơi từ ảnh** (nhận diện thế cờ từ ảnh & đánh tiếp với máy) và tab **Học** (luyện đố chiến thuật phân theo chủ đề kèm âm thanh nước đi). |
+| **3. Chụp Ảnh Sạch · Quay Video Sạch · Livestream Ẩn Tool (`Android 14+`)** | • **📷 Chụp ảnh sạch (Miễn phí)**: Lưu ảnh PNG bàn cờ sắc nét vào thư viện mà không dính khung nổi hay mũi tên.<br>• **🎥 Quay video sạch (`VIP Video`)**: Xuất video MP4 100% chỉ gồm bàn cờ đang chơi.<br>• **📡 Chế độ Livestream Ẩn Tool (`VIP Livestream`, Android 14+)**: Ẩn hoàn toàn cửa sổ/khung nổi khỏi trình phát trực tiếp một ứng dụng trên Android 14+. |
+| **4. Gia Cố Bảo Mật Toàn Diện (`v2.6` Audited)** | • Đăng nhập Google OAuth an toàn qua Custom Tabs (chống văng sang app Chess.com cài ngoài), khóa cứng `HTTPS` + `network_security_config.xml`, cô lập Stockfish 19 NNUE bằng CSP `default-src 'none'`, chống sửa giờ thiết bị bằng monotonic lease, mã hóa R8 + chữ ký **APK Signature `v2 + v3`**. |
+| **5. Thanh Nổi Gọn Nhẹ & 45+ Khai Cuộc (`⚙`)** | • Hiển thị **Mũi tên gợi ý** (`!!` Thiên tài, `★` Tốt nhất, `✓` Khá, Premove) và thanh **Adaptive Eval Bar**.<br>• Tích hợp **45+ Khai cuộc Trắng / Đen** (**Alien Gambit**, **London System**, **Queen's Gambit**, **Sicilian Najdorf/Dragon**, **Stafford**...). |
 
 ---
 
@@ -47,9 +49,9 @@
 Yêu cầu: **JDK 17–21** và **Android SDK (`compileSdk 35`)**.
 
 ```bash
-# Chạy toàn bộ 38 bộ kiểm thử JUnit (Vision, Lichess, Endgame, Black Sync, Promotion, Alien Gambit & Security Hardening)
+# Chạy toàn bộ bộ kiểm thử JUnit (Vision, Stockfish, Tactics, Snapshot Play, Ghost Media, VIP Lease & Security Hardening)
 ./gradlew testDebugUnitTest
 
-# Đóng gói APK Release Universal (~1.9 MB R8, tương thích mọi dòng máy Android 7.0 – 15+)
+# Đóng gói APK Release Universal (~3.0 MB R8, ký v2+v3, tương thích mọi dòng máy Android 7.0 – 15+)
 ./gradlew assembleRelease
 ```

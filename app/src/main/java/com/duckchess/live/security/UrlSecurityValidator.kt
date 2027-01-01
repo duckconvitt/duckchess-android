@@ -38,14 +38,24 @@ object UrlSecurityValidator {
         BLOCK
     }
 
+    private val WEBVIEW_UA_WV_TOKEN_REGEX = Regex(";\\s*wv(?=\\))", RegexOption.IGNORE_CASE)
+    private val WEBVIEW_UA_VERSION_TOKEN_REGEX = Regex("\\bVersion/\\d+(?:\\.\\d+)*\\s+", RegexOption.IGNORE_CASE)
+
     /**
-     * RFC 8252 (OAuth 2.0 for Native Apps) compliance:
-     * Preserves Android WebView's native User-Agent string untouched (never stripping "; wv"),
-     * ensuring Google / Apple / social OAuth providers are never tricked into embedded WebView auth.
+     * Normalizes Android WebView's User-Agent into a clean Chrome Mobile User-Agent
+     * (stripping `; wv` and `Version/4.0 `) so Google / Apple / social SSO on Chess.com & Lichess
+     * completes 100% inside `InAppChessActivity`'s isolated WebView cookie jar without triggering
+     * Google `403 disallowed_useragent` or Chrome Custom Tabs -> `com.chess` App-Link hijacking.
      */
     fun resolveCompliantWebViewUserAgent(defaultUserAgent: String?): String? {
         if (defaultUserAgent.isNullOrBlank()) return null
-        return defaultUserAgent
+        val trimmed = defaultUserAgent.trim()
+        if (trimmed.isEmpty()) return null
+        return trimmed
+            .replace(WEBVIEW_UA_WV_TOKEN_REGEX, "")
+            .replace(WEBVIEW_UA_VERSION_TOKEN_REGEX, "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
     }
 
     private val TRUSTED_OAUTH_EXACT_OR_SUFFIX_HOSTS = listOf(
@@ -59,7 +69,6 @@ object UrlSecurityValidator {
         "idmsa.apple.com",
         "facebook.com",
         "fb.com",
-        "auth0.com",
         "login.microsoftonline.com",
         "login.live.com",
         "discord.com",
@@ -292,6 +301,21 @@ object UrlSecurityValidator {
     }
 
     /**
+     * Returns true strictly for official Google Identity Services / Google Accounts origins
+     * (`accounts.google.com`, regional `accounts.google.<tld>`, `gds.google.com`, `consent.google.com`)
+     * used by Sign-In With Google GIS iframes and One-Tap flows.
+     */
+    fun isGoogleIdentityHost(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val parsed = parseHttpsUrlParts(rawUrl.trim()) ?: return false
+        val host = parsed.asciiHost
+        return host == "accounts.google.com" ||
+            isOfficialRegionalGoogleAccountsHost(host) ||
+            host == "gds.google.com" ||
+            host == "consent.google.com"
+    }
+
+    /**
      * Dynamically extracts official external OAuth provider hostnames (including regional
      * `accounts.google.<tld>` variants embedded in primary URLs or `continue=`/`redirect_uri=` params)
      * while strictly excluding first-party chess domains and spoofing lookalikes (`accounts.google.com.evil.tld`).
@@ -348,14 +372,14 @@ object UrlSecurityValidator {
      * Whitelists main-frame Embedded WebView navigations strictly to:
      * 1. Official Chess.com (`chess.com`, `*.chess.com`) including first-party Chess.com login
      * 2. Official Lichess (`lichess.org`, `*.lichess.org`) including first-party Lichess login
-     * 3. The single custom chess hostname explicitly typed & approved by the user (`approvedCustomHost`)
-     *
-     * External OAuth identity providers (`accounts.google.<tld>`, `appleid.apple.com`, `facebook.com/dialog/oauth`, etc.)
-     * return FALSE here so they are routed to Chrome Custom Tabs (`CustomTabsIntent`) per RFC 8252.
+     * 3. Official verified SSO / OAuth identity providers (`accounts.google.<tld>`, `appleid.apple.com`, etc.)
+     *    so third-party Chess.com / Lichess OAuth callbacks remain inside the WebView cookie jar and never
+     *    get hijacked into the external `com.chess` native app via Chrome Custom Tabs App Links
+     * 4. The single custom chess hostname explicitly typed & approved by the user (`approvedCustomHost`)
      */
     fun isAllowedInAppMainFrameNavigation(rawUrl: String?, approvedCustomHost: String?): Boolean {
         if (!isAllowedWebViewRequestUrl(rawUrl, allowAboutBlank = false)) return false
-        if (isExternalOAuthProviderUrl(rawUrl)) return false
+        if (isExternalOAuthProviderUrl(rawUrl)) return true
         val kind = classifySiteOrigin(rawUrl)
         return when (kind) {
             is SiteOriginKind.ChessCom, is SiteOriginKind.Lichess -> true
@@ -379,9 +403,6 @@ object UrlSecurityValidator {
     ): MainFrameNavigationAction {
         if (!isAllowedWebViewRequestUrl(rawUrl, allowAboutBlank = false)) {
             return MainFrameNavigationAction.BLOCK
-        }
-        if (isExternalOAuthProviderUrl(rawUrl)) {
-            return MainFrameNavigationAction.OPEN_IN_CUSTOM_TAB
         }
         if (isAllowedInAppMainFrameNavigation(rawUrl, approvedCustomHost)) {
             return MainFrameNavigationAction.ALLOW_IN_WEBVIEW

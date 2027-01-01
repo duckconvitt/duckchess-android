@@ -225,7 +225,9 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             calibratedBlackL = bestUser.blackL
             if (!keepOrientation) {
                 val inferredOri = inferMidGameOrientation(canonicalPixels, sigs, arrowMask)
-                orientation = inferredOri ?: bestUser.orientation
+                if (inferredOri != null) {
+                    orientation = inferredOri
+                }
             }
             return true
         }
@@ -264,9 +266,7 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         arrowMask: BooleanArray? = null,
         preferredOrientation: String? = null
     ): RecognitionOutput {
-        if (!isCalibrated) {
-            selectBestTheme(canonicalPixels, arrowMask, keepOrientation = true)
-        }
+        selectBestTheme(canonicalPixels, arrowMask, keepOrientation = true)
         val sigs = extractAllSignatures(canonicalPixels, arrowMask)
         val features = extractBoardColorFeatures(canonicalPixels, sigs, arrowMask)
 
@@ -280,23 +280,26 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         val evidenceScore = evaluateOrientationEvidence(sigs, features)
 
         val resolvedOri = when {
-            normPref != null -> {
-                if (abs(evidenceScore) < 2.25f) {
-                    normPref
-                } else if (evidenceScore > 0f) {
-                    "white"
-                } else {
-                    "black"
-                }
-            }
-            directMidOri != null -> directMidOri
+            directMidOri != null && (normPref == null || directMidOri == normPref || abs(evidenceScore) >= 1.15f) -> directMidOri
+            normPref != null && abs(evidenceScore) < 1.35f -> normPref
             evidenceScore >= 1.0f -> "white"
             evidenceScore <= -1.0f -> "black"
+            directMidOri != null -> directMidOri
+            evidenceScore > 0.25f -> "white"
+            evidenceScore < -0.25f -> "black"
             else -> orientation
         }
 
         orientation = resolvedOri
         return recognizeWithPrecomputed(canonicalPixels, sigs, features, arrowMask)
+    }
+
+    /**
+     * Detects 180-degree orientation inversion when >= 6 White pieces map onto Ranks 7..8 AND
+     * >= 6 Black pieces map onto Ranks 1..2 while each army has <= 2 pieces on its own home ranks.
+     */
+    fun isInvertedCampBitboards(whiteBb: Long, blackBb: Long): Boolean {
+        return Companion.isInvertedCampBitboards(whiteBb, blackBb)
     }
 
     private fun inferMidGameOrientation(
@@ -573,21 +576,21 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
 
         if (maxPlies < 1) return null
 
-        // 2. Early opening 1..maxPlies check (28..32 pieces)
+        // 2. Early opening 0..maxPlies check (28..32 pieces, including low-contrast custom piece sets)
         val order = (0 until 64).sortedByDescending { features.occScores[it] }
         var bestK = 0
         var bestRatio = 0f
         for (k in 28..32) {
             val occMin = features.occScores[order[k - 1]]
             val empMax = features.occScores[order[k]]
-            if (occMin < 0.12f || empMax > occMin * 0.52f) continue
+            if (occMin < 0.085f || empMax > occMin * 0.56f) continue
             val ratio = (occMin + 0.01f) / (empMax + 0.01f)
             if (ratio > bestRatio) {
                 bestRatio = ratio
                 bestK = k
             }
         }
-        if (bestK < 28 || bestRatio < 2.0f) return null
+        if (bestK < 28 || bestRatio < 1.80f) return null
 
         val occVis = IntArray(bestK) { order[it] }
         val armyMap = classifyTwoArmyColors(features.fillLabs, occVis)
@@ -600,7 +603,7 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             if (c < minConf) minConf = c
         }
         val meanArmyConf = confAcc / bestK.toFloat()
-        if (meanArmyConf < 0.38f || minConf < 0.24f) return null
+        if (meanArmyConf < 0.32f || minConf < 0.17f) return null
 
         val wVis = armyMap.filter { it.value.first == 'w' }.keys
         val bVis = armyMap.filter { it.value.first == 'b' }.keys
@@ -611,8 +614,8 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         val botW = wVis.count { it >= 48 }
         val botB = bVis.count { it >= 48 }
         val inferredOri = when {
-            botW >= 12 && topB >= 12 && topW == 0 && botB == 0 -> "white"
-            botB >= 12 && topW >= 12 && topB == 0 && botW == 0 -> "black"
+            botW >= 12 && topB >= 12 && topW <= 1 && botB <= 1 && (topW + botB) <= 1 -> "white"
+            botB >= 12 && topW >= 12 && topB <= 1 && botW <= 1 && (topB + botW) <= 1 -> "black"
             else -> return null
         }
 
@@ -620,6 +623,17 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         for (vi in wVis) obsWhite = obsWhite or (1L shl ChessPosition.visualIndexToSquare(vi, inferredOri))
         var obsBlack = 0L
         for (vi in bVis) obsBlack = obsBlack or (1L shl ChessPosition.visualIndexToSquare(vi, inferredOri))
+
+        val startPos = ChessPosition.start()
+        if (obsWhite == startPos.whiteBitboard && obsBlack == startPos.blackBitboard) {
+            return OpeningDetection(
+                ChessPosition.STARTING_FEN,
+                ChessPosition.STARTING_BOARD_FEN,
+                inferredOri,
+                emptyList(),
+                meanArmyConf
+            )
+        }
 
         val hlVis = inferHighlightedVisualPair(canonicalPixels, arrowMask)
         val hlSet = if (hlVis != null) {
@@ -828,7 +842,13 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             blackBb = blackBb
         )
 
-        val (hlVisPair, hlVisSingle) = inferHighlightedVisualSquares(canonicalPixels, arrowMask)
+        val repairedPosForHl = ChessPosition.fromFen("$repairedFen w - - 0 1")
+        val (hlVisPair, hlVisSingle) = inferHighlightedVisualSquares(
+            canonicalPixels,
+            arrowMask,
+            repairedPosForHl,
+            orientation
+        )
         val hlSquares = if (hlVisPair != null) {
             ChessPosition.visualIndexToSquare(hlVisPair.first, orientation) to
                 ChessPosition.visualIndexToSquare(hlVisPair.second, orientation)
@@ -1142,18 +1162,27 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
      * Lichess olive-green opposite-parity implied-overlay & blue-drop pair matching +
      * 3-square check-glow cosine pair recovery + 1-square capture highlight detection.
      */
-    fun inferHighlightedVisualPair(canonicalPixels: IntArray, arrowMask: BooleanArray? = null): Pair<Int, Int>? {
-        return detectHighlightedMovePair(canonicalPixels, arrowMask).first
+    fun inferHighlightedVisualPair(
+        canonicalPixels: IntArray,
+        arrowMask: BooleanArray? = null,
+        recognizedPos: ChessPosition? = null,
+        ori: String = orientation
+    ): Pair<Int, Int>? {
+        return detectHighlightedMovePair(canonicalPixels, arrowMask, recognizedPos, ori).first
     }
 
     private fun inferHighlightedVisualSquares(
         canonicalPixels: IntArray,
-        arrowMask: BooleanArray? = null
-    ): Pair<Pair<Int, Int>?, Int?> = detectHighlightedMovePair(canonicalPixels, arrowMask)
+        arrowMask: BooleanArray? = null,
+        recognizedPos: ChessPosition? = null,
+        ori: String = orientation
+    ): Pair<Pair<Int, Int>?, Int?> = detectHighlightedMovePair(canonicalPixels, arrowMask, recognizedPos, ori)
 
     private fun detectHighlightedMovePair(
         canonicalPixels: IntArray,
-        arrowMask: BooleanArray? = null
+        arrowMask: BooleanArray? = null,
+        recognizedPos: ChessPosition? = null,
+        ori: String = orientation
     ): Pair<Pair<Int, Int>?, Int?> {
         val step = BOARD_SIZE / 8
         val colors = Array(64) { FloatArray(3) } // [0]=B, [1]=G, [2]=R
@@ -1231,22 +1260,31 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         val ranked = (0 until 64).sortedByDescending { distances[it] }
         val first = ranked[0]; val second = ranked[1]; val third = ranked[2]; val fourth = ranked[3]
 
-        fun isPremoveOrCheckTint(idx: Int): Boolean {
+        fun isRedOrPinkTint(idx: Int): Boolean {
             if (!borderUnmasked[idx]) return false
             val b = colors[idx][0]; val g = colors[idx][1]; val r = colors[idx][2]
             val db = deltas[idx][0]; val dg = deltas[idx][1]; val dr = deltas[idx][2]
 
-            // 1. Coral-red premove / check glow (Chess.com & Lichess red)
+            // Exclude warm Orange / Amber last-move highlights where Green clearly exceeds Blue
+            val isWarmOrange = (g - b) >= 34f && (dg - db) >= 18f && db <= -20f
             val redShift = dr - max(db, dg)
             val redAbs = r - max(b, g)
-            if (redShift >= 28f && redAbs >= 34f) return true
+            if (!isWarmOrange && redShift >= 28f && redAbs >= 34f) return true
 
-            // 2. Pink / magenta premove (both R and B exceed G; never matches cyan where G >> R)
-            if ((r - g) >= 24f && (b - g) >= 20f && ((dr - dg) + (db - dg)) >= 20f) return true
+            // Pink / magenta tint (both R and B exceed G; never matches cyan where G >> R)
+            return (r - g) >= 24f && (b - g) >= 20f && ((dr - dg) + (db - dg)) >= 20f
+        }
 
-            // 3. Deep dark-indigo / violet premove (Lichess rgba(20, 30, 85, 0.5) where R and G both darken sharply,
-            // unlike cyan last-move highlights on Blue boards where G stays bright / increases)
-            return (db - dg) >= 26f && (b - g) >= 22f && dg <= -24f && dr <= -24f
+        fun isPremoveOrCheckTint(idx: Int): Boolean {
+            if (!borderUnmasked[idx]) return false
+            if (isRedOrPinkTint(idx)) return true
+            val b = colors[idx][0]; val g = colors[idx][1]
+            val db = deltas[idx][0]; val dg = deltas[idx][1]; val dr = deltas[idx][2]
+
+            // Deep dark-indigo / violet premove (Lichess rgba(20, 30, 85, 0.5) where R and G both darken sharply
+            // and absolute B/G are dark — preserves bright Chess.com Blue/Sky-Blue last-move highlights!)
+            return (db - dg) >= 26f && (b - g) >= 22f && dg <= -24f && dr <= -24f &&
+                (b < 168f || db <= -8f) && g < 142f
         }
 
         fun areCompatibleHighlightPair(a: Int, b: Int, minCos: Float = 0.84f, minMagRatio: Float = 0.52f): Boolean {
@@ -1257,33 +1295,56 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             val cosAb = cosineSim(deltas[a], distA, deltas[b], distB)
             if (cosAb >= minCos && magRatio >= minMagRatio) return true
 
-            // Consistent yellow-green / olive-green blue-drop on both squares (ΔB < -18 && ΔG - ΔB > 18)
+            // Consistent yellow-green / olive-green / warm-orange blue-drop on both squares
             val ygA = deltas[a][0] < -18f && (deltas[a][1] - deltas[a][0]) > 18f
             val ygB = deltas[b][0] < -18f && (deltas[b][1] - deltas[b][0]) > 18f
-            if (ygA && ygB && magRatio >= 0.34f) return true
+            if (ygA && ygB && magRatio >= 0.34f && cosAb >= 0.25f) return true
 
-            // Opposite-parity implied-overlay check: C_implied = (C_obs - (1 - 0.42) * C_med) / 0.42
-            // Handles Lichess olive-green rgba(155, 199, 0, 0.41) & translucent highlights whose RGB sits
-            // between dark and light square medians (causing raw ΔR / ΔG to flip sign across parities).
+            // Multi-alpha opposite-parity implied-overlay check:
+            // Handles Yellow, Lichess Olive, Blue/Cyan, Orange, and Red/Coral across opacities 0.40..0.90
             val parA = ((a / 8) + (a % 8)) and 1
             val parB = ((b / 8) + (b % 8)) and 1
-            if (parA != parB && magRatio >= 0.32f) {
-                val alpha = 0.42f
-                val keep = 1f - alpha
-                val impBa = (colors[a][0] - keep * medB[parA]) / alpha
-                val impGa = (colors[a][1] - keep * medG[parA]) / alpha
-                val impRa = (colors[a][2] - keep * medR[parA]) / alpha
+            if (parA != parB && magRatio >= 0.30f) {
+                val maxImpDiff = max(26f, bgSep * 0.37f)
+                var stepIdx = 0
+                while (stepIdx < 4) {
+                    val alpha = when (stepIdx) {
+                        0 -> 0.42f
+                        1 -> 0.58f
+                        2 -> 0.74f
+                        else -> 0.88f
+                    }
+                    stepIdx++
+                    val keep = 1f - alpha
+                    val impBa = (colors[a][0] - keep * medB[parA]) / alpha
+                    val impGa = (colors[a][1] - keep * medG[parA]) / alpha
+                    val impRa = (colors[a][2] - keep * medR[parA]) / alpha
 
-                val impBb = (colors[b][0] - keep * medB[parB]) / alpha
-                val impGb = (colors[b][1] - keep * medG[parB]) / alpha
-                val impRb = (colors[b][2] - keep * medR[parB]) / alpha
+                    val impBb = (colors[b][0] - keep * medB[parB]) / alpha
+                    val impGb = (colors[b][1] - keep * medG[parB]) / alpha
+                    val impRb = (colors[b][2] - keep * medR[parB]) / alpha
 
-                val dImpB = impBa - impBb
-                val dImpG = impGa - impGb
-                val dImpR = impRa - impRb
-                val impDiff = sqrt(dImpB * dImpB + dImpG * dImpG + dImpR * dImpR)
-                val maxImpDiff = max(25f, bgSep * 0.35f)
-                if (impDiff <= maxImpDiff) return true
+                    val dImpB = impBa - impBb
+                    val dImpG = impGa - impGb
+                    val dImpR = impRa - impRb
+                    val impDiff = sqrt(dImpB * dImpB + dImpG * dImpG + dImpR * dImpR)
+                    if (impDiff <= maxImpDiff) {
+                        val mImpB = 0.5f * (impBa + impBb)
+                        val mImpG = 0.5f * (impGa + impGb)
+                        val mImpR = 0.5f * (impRa + impRb)
+                        val dev0 = sqrt(
+                            (mImpB - medB[0]) * (mImpB - medB[0]) +
+                                (mImpG - medG[0]) * (mImpG - medG[0]) +
+                                (mImpR - medR[0]) * (mImpR - medR[0])
+                        )
+                        val dev1 = sqrt(
+                            (mImpB - medB[1]) * (mImpB - medB[1]) +
+                                (mImpG - medG[1]) * (mImpG - medG[1]) +
+                                (mImpR - medR[1]) * (mImpR - medR[1])
+                        )
+                        if (dev0 >= 18f && dev1 >= 18f) return true
+                    }
+                }
             }
             return false
         }
@@ -1291,7 +1352,6 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         val hasPremoveTint = ranked.take(4).any { distances[it] >= 18f && isPremoveOrCheckTint(it) }
         if (hasPremoveTint) {
             val clean = ranked.take(10).filter { !isPremoveOrCheckTint(it) }
-            if (clean.isEmpty()) return null to null
             if (clean.size >= 2) {
                 val a = clean[0]; val b = clean[1]
                 val c = if (clean.size >= 3) clean[2] else b
@@ -1300,10 +1360,58 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
                     if (distances[b] >= max(1f, distances[c]) * 1.45f && areCompatibleHighlightPair(a, b)) return (a to b) to null
                 }
             }
-            val topSingle = clean[0]
-            val nextDist = if (clean.size >= 2) distances[clean[1]] else 0f
-            if (distances[topSingle] >= 28f && nextDist < 16f && distances[topSingle] >= max(1f, nextDist) * 2.5f) {
-                return null to topSingle
+            if (clean.isNotEmpty()) {
+                val topSingle = clean[0]
+                val nextDist = if (clean.size >= 2) distances[clean[1]] else 0f
+                if (distances[topSingle] >= 28f && nextDist < 16f && distances[topSingle] >= max(1f, nextDist) * 2.5f) {
+                    return null to topSingle
+                }
+            }
+
+            // Safe Red/Coral/Pink Last-Move Theme recovery when no non-red highlight exists:
+            // - 1 red square => Checked-King glow (returns null to null)
+            // - 2 (or 3 with 1 Checked-King) compatible red squares => accepted ONLY if they form a
+            //   geometrically legal completed move (1 empty origin -> 1 occupied destination) on a non-start board.
+            if (recognizedPos != null && recognizedPos.boardFen() != ChessPosition.STARTING_BOARD_FEN) {
+                val redRanked = ranked.take(6).filter { distances[it] >= 20f && isRedOrPinkTint(it) }
+                if (redRanked.size >= 2) {
+                    val filteredRed = if (redRanked.size >= 3) {
+                        val dropCheckedKing = redRanked.filterNot { vis ->
+                            val sq = ChessPosition.visualIndexToSquare(vis, ori)
+                            val p = recognizedPos.pieceAt(sq)
+                            (p == 'K' && recognizedPos.isInCheck(true)) ||
+                                (p == 'k' && recognizedPos.isInCheck(false))
+                        }
+                        if (dropCheckedKing.size < redRanked.size) dropCheckedKing else redRanked
+                    } else redRanked
+
+                    if (filteredRed.size >= 2) {
+                        val rA = filteredRed[0]
+                        val rB = filteredRed[1]
+                        val nextNoise = if (filteredRed.size >= 3) {
+                            distances[filteredRed[2]]
+                        } else {
+                            val firstNonRed = ranked.firstOrNull { it != rA && it != rB && !isRedOrPinkTint(it) }
+                            if (firstNonRed != null) distances[firstNonRed] else 0f
+                        }
+                        if (distances[rB] >= max(1f, nextNoise) * 1.65f && areCompatibleHighlightPair(rA, rB)) {
+                            val sA = ChessPosition.visualIndexToSquare(rA, ori)
+                            val sB = ChessPosition.visualIndexToSquare(rB, ori)
+                            val pA = recognizedPos.pieceAt(sA)
+                            val pB = recognizedPos.pieceAt(sB)
+                            if ((pA == '.') != (pB == '.')) {
+                                val src = if (pA == '.') sA else sB
+                                val dst = if (pA == '.') sB else sA
+                                val movedPiece = recognizedPos.pieceAt(dst)
+                                val kingMovedIntoCheck = (movedPiece == 'K' && recognizedPos.isInCheck(true)) ||
+                                    (movedPiece == 'k' && recognizedPos.isInCheck(false))
+                                if (!kingMovedIntoCheck && recognizedPos.matchesMoveGeometry(src, dst, movedPiece)) {
+                                    return (rA to rB) to null
+                                }
+                            }
+                        }
+                    }
+                }
             }
             return null to null
         }
@@ -1555,8 +1663,10 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
 
             Arrays.sort(diffs, 0, diffCount)
             val p80 = if (diffCount > 0) diffs[((diffCount * 0.80f).toInt()).coerceIn(0, diffCount - 1)] else 0f
+            val p92 = if (diffCount > 0) diffs[((diffCount * 0.92f).toInt()).coerceIn(0, diffCount - 1)] else 0f
+            val effDe = if (ringFg >= 14) max(p80, p92 * 0.72f) else p80
             val sig = sigs[idx]
-            var rawOcc = p80 * 0.02f + edgeEnergy(sig) * 2.5f
+            var rawOcc = effDe * 0.02f + edgeEnergy(sig) * 2.5f
 
             // Reject small centered circular legal-move dots (energy confined to r <= 6px center
             // while outer piece ring r in 8..16px is completely empty) so tapping a King in a
@@ -1596,7 +1706,7 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             }
             Arrays.sort(innerEdges, 0, edgeCount)
             val p82 = if (edgeCount > 0) innerEdges[((edgeCount * 0.82f).toInt()).coerceIn(0, edgeCount - 1)] else 0f
-            val thr = max(0.14f, p82 * 0.55f)
+            val thr = max(0.085f, p82 * 0.55f)
 
             var scanCount = 0
             for (sy in 4 until SIG - 4) {
@@ -1645,9 +1755,9 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
                 }
             }
 
-            // Graceful fallback if < 6 foreground pixels pass (or if only a <45% cartoon outline ring
+            // Graceful fallback if < 6 foreground pixels pass (or if only a <45% cartoon/sketch outline ring
             // passed while the majority interior fill had subtle ΔE against a same-brightness tile)
-            if (fgCount < 6 || (scanCount >= 16 && fgCount < (scanCount * 0.45f).toInt())) {
+            if (fgCount < 6 || (scanCount >= 8 && fgCount < (scanCount * 0.45f).toInt())) {
                 if (scanCount >= 10) {
                     System.arraycopy(scanL, 0, fgL, 0, scanCount)
                     System.arraycopy(scanA, 0, fgA, 0, scanCount)
@@ -1655,11 +1765,13 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
                     fgCount = scanCount
                 } else {
                     fgCount = 0
+                    var patchTotal = 0
                     val pStart = (14 * step) / 48
                     val pEnd = (34 * step) / 48
                     for (dy in pStart until pEnd step 2) {
                         for (dx in pStart until pEnd step 2) {
                             if (arrowMask != null && arrowMask[(y0 + dy) * BOARD_SIZE + (x0 + dx)]) continue
+                            patchTotal++
                             val off = (dy * step + dx) * 3
                             val l = labBuf[off]; val a = labBuf[off + 1]; val b = labBuf[off + 2]
                             val dl = l - bgLab[0]; val da = a - bgLab[1]; val db = b - bgLab[2]
@@ -1669,10 +1781,11 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
                             }
                         }
                     }
-                    if (fgCount < 6) {
+                    if (fgCount < 6 || (patchTotal >= 16 && fgCount < (patchTotal * 0.36f).toInt())) {
                         fgCount = 0
                         for (dy in pStart until pEnd step 2) {
                             for (dx in pStart until pEnd step 2) {
+                                if (arrowMask != null && arrowMask[(y0 + dy) * BOARD_SIZE + (x0 + dx)]) continue
                                 val off = (dy * step + dx) * 3
                                 fgL[fgCount] = labBuf[off]
                                 fgA[fgCount] = labBuf[off + 1]
@@ -1747,17 +1860,19 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             }
             for (vi in occupiedIndices) {
                 val l = fillLabs[vi * 3]; val a = fillLabs[vi * 3 + 1]; val b = fillLabs[vi * 3 + 2]
-                // Down-weight (Δa² + Δb²) by 0.18f when strong red check-glow tint (a* > 154) is present
-                val chromaW = if (a > 154f) 0.18f else 1.0f
+                // Down-weight (Δa² + Δb²) by 0.18f when strong check-glow or saturated Blue/Orange/Red highlight tint is present
+                val highChroma = abs(a - 128f) > 26f || abs(b - 128f) > 36f
+                val chromaW = if (highChroma) 0.18f else 1.0f
                 val dd = (l - cDark[0]) * (l - cDark[0]) +
                     chromaW * ((a - cDark[1]) * (a - cDark[1]) + (b - cDark[2]) * (b - cDark[2]))
                 val dl = (l - cLight[0]) * (l - cLight[0]) +
                     chromaW * ((a - cLight[1]) * (a - cLight[1]) + (b - cLight[2]) * (b - cLight[2]))
-                val effA = if (a > 154f) 128f + (a - 128f) * 0.25f else a
+                val effA = if (highChroma) 128f + (a - 128f) * 0.25f else a
+                val effB = if (highChroma) 128f + (b - 128f) * 0.25f else b
                 if (dd <= dl) {
-                    sumD[0] += l; sumD[1] += effA; sumD[2] += b; wD += 1f
+                    sumD[0] += l; sumD[1] += effA; sumD[2] += effB; wD += 1f
                 } else {
-                    sumL[0] += l; sumL[1] += effA; sumL[2] += b; wL += 1f
+                    sumL[0] += l; sumL[1] += effA; sumL[2] += effB; wL += 1f
                 }
             }
             if (wD > 0f) { cDark[0] = sumD[0] / wD; cDark[1] = sumD[1] / wD; cDark[2] = sumD[2] / wD }
@@ -1769,14 +1884,15 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             cLight[0] = tmp0; cLight[1] = tmp1; cLight[2] = tmp2
         }
         val lSep = cLight[0] - cDark[0]
-        val minSep = if (useSparsePrior) 28f else 36f
+        val minSep = if (useSparsePrior) 26f else 30f
         if (lSep < minSep) return emptyMap()
-        val sepFactor = ((lSep - 26f) / 40f).coerceIn(0f, 1f)
+        val sepFactor = ((lSep - 22f) / 40f).coerceIn(0f, 1f)
 
         val out = HashMap<Int, Pair<Char, Float>>(occupiedIndices.size)
         for (vi in occupiedIndices) {
             val l = fillLabs[vi * 3]; val a = fillLabs[vi * 3 + 1]; val b = fillLabs[vi * 3 + 2]
-            val chromaW = if (a > 154f) 0.18f else 1.0f
+            val highChroma = abs(a - 128f) > 26f || abs(b - 128f) > 36f
+            val chromaW = if (highChroma) 0.18f else 1.0f
             val dW = sqrt(
                 (l - cLight[0]) * (l - cLight[0]) +
                     chromaW * ((a - cLight[1]) * (a - cLight[1]) + (b - cLight[2]) * (b - cLight[2]))
@@ -1877,7 +1993,8 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             }
         }
         val outerAvg = outerSum / 32f
-        return outerAvg >= 0.06f && outerMin >= 0.03f && outerMin > innerMax * 1.35f
+        return (outerAvg >= 0.06f && outerMin >= 0.03f && outerMin > innerMax * 1.35f) ||
+            (outerAvg >= 0.038f && outerMin >= 0.018f && outerMin > max(0.014f, innerMax * 1.65f))
     }
 
     private fun edgeEnergy(sig: FloatArray): Float {
@@ -2360,9 +2477,21 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
             return c
         }
 
-        private fun isArmyOverflow(c: IntArray): Boolean {
+        private fun isArmyOverflow(c: IntArray): Boolean = armyViolation(c) > 0
+
+        private fun armyViolation(c: IntArray): Int {
             val excess = max(0, c[2] - 2) + max(0, c[3] - 2) + max(0, c[4] - 2) + max(0, c[5] - 1)
-            return c[0] > 16 || c[1] > 8 || c[1] + excess > 8
+            return max(0, c[0] - 16) + max(0, c[1] - 8) + max(0, c[1] + excess - 8)
+        }
+
+        internal fun isInvertedCampBitboards(whiteBb: Long, blackBb: Long): Boolean {
+            val ranks12 = 0x0000_0000_0000_FFFFL
+            val ranks78 = -0x0001_0000_0000_0000L // 0xFFFF_0000_0000_0000UL
+            val wTop = java.lang.Long.bitCount(whiteBb and ranks78)
+            val bBot = java.lang.Long.bitCount(blackBb and ranks12)
+            val wBot = java.lang.Long.bitCount(whiteBb and ranks12)
+            val bTop = java.lang.Long.bitCount(blackBb and ranks78)
+            return wTop >= 6 && bBot >= 6 && wBot <= 2 && bTop <= 2
         }
 
         private fun countOf(c: IntArray, lower: Char): Int = when (lower) {
@@ -2376,8 +2505,10 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
 
         /**
          * Returns square -> corrected label for boards whose piece material is physically impossible
-         * (army > 16 pieces, or pawns + promoted-officer excess > 8). Prefers relabeling the square with
-         * the smallest prototype-distance penalty into a class the receiving army is missing.
+         * (army > 16 pieces, or pawns + promoted-officer excess > 8), supporting both single-army
+         * and simultaneous dual-army overflow (e.g. uncalibrated custom piece sets before learning).
+         * Prefers relabeling the square with the smallest prototype-distance penalty into a class
+         * the receiving army is missing while strictly reducing total material violation.
          * Kings are never touched (handled by the King repair steps).
          */
         internal fun repairArmyMaterialOverflow(
@@ -2386,16 +2517,22 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         ): Map<Int, Char> {
             val work = board.copyOf()
             val fixes = LinkedHashMap<Int, Char>()
-            repeat(6) {
+            repeat(16) {
                 val wc = armyCounts(work, true)
                 val bc = armyCounts(work, false)
-                val wOver = isArmyOverflow(wc)
-                val bOver = isArmyOverflow(bc)
-                if (wOver == bOver) return fixes // nothing to fix, or both broken (ambiguous)
-                val srcWhite = wOver
-                val dstCounts = if (srcWhite) bc else wc
+                val wViol = armyViolation(wc)
+                val bViol = armyViolation(bc)
+                if (wViol == 0 && bViol == 0) return fixes
+                val srcWhite = if ((wViol > 0) != (bViol > 0)) {
+                    wViol > 0
+                } else {
+                    wViol >= bViol
+                }
                 val srcCounts = if (srcWhite) wc else bc
-                val canCross = dstCounts[0] < 16
+                val dstCounts = if (srcWhite) bc else wc
+                val oldSrcViol = if (srcWhite) wViol else bViol
+                val oldDstViol = if (srcWhite) bViol else wViol
+                val canCross = dstCounts[0] < 16 && oldDstViol == 0
 
                 var bestSq = -1
                 var bestCh = '.'
@@ -2405,25 +2542,29 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
                     if (cur == '.' || cur.isUpperCase() != srcWhite || cur.lowercaseChar() == 'k') continue
                     val curCost = costOf(sq, cur)
                     val backRank = (sq shr 3) == 0 || (sq shr 3) == 7
-                    // Candidate target classes: cross-army (preferred) or same-army deficit relabel.
-                    val targets = ArrayList<Pair<Char, Boolean>>(10)
+                    val targets = ArrayList<Triple<Char, Boolean, Boolean>>(10) // (targetChar, isMissing, isCross)
                     for ((lower, start) in START_COUNTS) {
                         if (lower == 'p' && backRank) continue
                         if (canCross) {
                             val dstCh = if (srcWhite) lower else lower.uppercaseChar()
                             val missing = countOf(dstCounts, lower) < start
-                            targets.add(dstCh to missing)
+                            targets.add(Triple(dstCh, missing, true))
                         }
                         if (srcCounts[0] <= 16 && lower != cur.lowercaseChar()) {
                             val sameCh = if (srcWhite) lower.uppercaseChar() else lower
                             val missing = countOf(srcCounts, lower) < start
-                            if (missing) targets.add(sameCh to true)
+                            if (missing) targets.add(Triple(sameCh, true, false))
                         }
                     }
-                    for ((ch, missing) in targets) {
+                    for ((ch, missing, isCross) in targets) {
+                        work[sq] = ch
+                        val newSrcViol = armyViolation(armyCounts(work, srcWhite))
+                        val newDstViol = armyViolation(armyCounts(work, !srcWhite))
+                        work[sq] = cur
+                        if (newSrcViol >= oldSrcViol || newDstViol > oldDstViol) continue
                         val delta = costOf(sq, ch) - curCost
-                        // Strongly prefer classes the receiving army is actually missing.
-                        val score = delta + if (missing) 0f else 1000f
+                        val crossPenalty = if (isCross && srcCounts[0] <= 16) 0.035f else 0f
+                        val score = delta + crossPenalty + if (missing) 0f else 1000f
                         if (score < bestScore) {
                             bestScore = score
                             bestSq = sq

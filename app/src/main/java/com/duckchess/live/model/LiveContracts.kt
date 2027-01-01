@@ -14,6 +14,26 @@ enum class EvalType {
     MATE
 }
 
+enum class EngineSpeedPreset(
+    val code: String,
+    val movetimeMs: Int,
+    val labelVi: String,
+    val pillLabelVi: String,
+    val hintVi: String
+) {
+    FAST("fast", 180, "Nhanh", "⚡ Nhanh", "Phù hợp với Siêu chớp (Bullet)"),
+    NORMAL("normal", 400, "Bình thường", "Thường", "Tính toán kỹ hơn · Phù hợp Cờ chớp"),
+    SLOW("slow", 1100, "Chậm", "Chậm", "Tính toán sâu · Phù hợp Cờ tiêu chuẩn");
+
+    companion object {
+        fun fromMovetime(ms: Int): EngineSpeedPreset = when {
+            ms <= 260 -> FAST
+            ms >= 850 -> SLOW
+            else -> NORMAL
+        }
+    }
+}
+
 /**
  * Score is always normalized from White's point of view (+ favors White, - favors Black).
  */
@@ -112,6 +132,8 @@ data class LiveSettings(
     val arrowOpacityPercent: Int = 88,
     val showOverlayArrows: Boolean = true,
     val showOverlayEvalBar: Boolean = true,
+    val showOverlayPremove: Boolean = true,
+    val soundEnabled: Boolean = true,
     val inAppChessUrl: String = "https://www.chess.com/play/online"
 ) {
     fun requiresEngineReanalysis(previous: LiveSettings?): Boolean {
@@ -120,7 +142,8 @@ data class LiveSettings(
             movetimeMs != previous.movetimeMs ||
             moveCount != previous.moveCount ||
             whiteOpeningKey != previous.whiteOpeningKey ||
-            blackOpeningKey != previous.blackOpeningKey
+            blackOpeningKey != previous.blackOpeningKey ||
+            showOverlayPremove != previous.showOverlayPremove
     }
 }
 
@@ -140,7 +163,13 @@ data class LiveStatusSnapshot(
     val statusMessage: String = "Mở Web Cờ trong app hoặc bật Khung nổi để phân tích trực tiếp",
     val analysis: AnalysisSnapshot? = null,
     val learnedThemeCount: Int = 0,
-    val boardNormRect: NormalizedRect? = null
+    val boardNormRect: NormalizedRect? = null,
+    val isRecordingCleanVideo: Boolean = false,
+    val recordingElapsedSec: Int = 0,
+    val isVipActive: Boolean = false,
+    val isLiveVipActive: Boolean = false,
+    val isLivestreamStealthActive: Boolean = false,
+    val isLivestreamOverlayHiddenByVolume: Boolean = false
 )
 
 interface LiveStateListener {
